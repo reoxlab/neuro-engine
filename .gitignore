@@ -1,0 +1,12 @@
+graphify-out/
+__pycache__/
+*.pyc
+.pytest_cache/
+runs/
+*.egg-info/
+build/
+dist/
+.venv/
+demo-frames*/
+/estudios/optuna/estudio.db*
+/estudios/optuna/trials/
