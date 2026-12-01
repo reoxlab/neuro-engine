@@ -30,7 +30,7 @@ from .evolucion import (
 from .entrenamiento_heats import evaluar_poblacion_heats
 from .hiperparametros import (
     CAMPOS_COCHE_ENGINE, ENGINE_DEFECTO, SESION_DEFECTO, HiperparametrosEngine, HiperparametrosPits,
-    HiperparametrosSesion,
+    HiperparametrosSesion, validar_plan_compuestos,
 )
 from .flota import evaluar_poblacion_lote
 
@@ -211,7 +211,8 @@ def entrenar(
             (por ejemplo, restaurado desde un checkpoint).
         n_oculta: Ancho oculto para Coches. None conserva la red del ambiente.
         pits: Opciones del muro que se aplican antes de iniciar el entrenamiento.
-        tam_heat: Si se indica, evalúa en heats escalares de hasta ese tamaño.
+        tam_heat: Si se indica, evalúa en heats escalares de hasta ese tamaño
+            con la red histórica de dos salidas.
         usar_flota: Si es ``True`` (solo ambiente ``coches``), cada
             generación se evalúa por lotes con ``flota`` (N episodios en
             una sola llamada Numba con ``prange``) en lugar de episodio
@@ -239,7 +240,7 @@ def entrenar(
     if n_oculta is not None or pits is not None or tam_heat is not None:
         if not isinstance(ambiente, Coches):
             raise ValueError("La red configurable, los pits y los heats requieren Coches.")
-        ambiente.configurar_estrategia(n_oculta, pits)
+        ambiente.configurar_estrategia(n_oculta, pits, n_salidas=2 if tam_heat is not None else None)
     if tam_heat is not None:
         HiperparametrosSesion(tam_heat=tam_heat)
         if usar_flota or registrar_mejor_trayectoria or not ambiente.trafico_en_obs:
@@ -257,9 +258,7 @@ def entrenar(
         poblacion = np.array(poblacion_inicial, dtype=np.float64, copy=True)
         forma_esperada = (cfg.tam_poblacion, n_parametros)
         if poblacion.shape != forma_esperada:
-            # Compatibilidad entre versiones: una población legacy (68 u 80)
-            # reanudada en un ambiente más nuevo (80, 86 o 98) se adapta con ceros
-            # en las filas nuevas mediante ambiente.adaptar_genoma.
+            # El ambiente adapta las entradas nuevas y, si aplica, el freno.
             if (
                 poblacion.ndim == 2
                 and poblacion.shape[0] == cfg.tam_poblacion
@@ -278,7 +277,7 @@ def entrenar(
                     ) from exc
                 print(
                     f"Aviso: población ({n_orig} parámetros) adaptada a "
-                    f"{n_parametros} parámetros (pesos nuevos a cero)."
+                    f"{n_parametros} parámetros."
                 )
             else:
                 raise ValueError(
@@ -307,6 +306,10 @@ def entrenar(
                 "usar_flota solo está soportado con el ambiente "
                 "'coches', no con %r." % (ambiente.nombre,)
             )
+        if ambiente.pits_activo and ambiente.cambio_ruedas and any(
+            nombre != ambiente.compuesto_inicial for nombre in ambiente.plan_compuestos
+        ):
+            raise ValueError("Un plan que cambia de compuesto requiere evaluación escalar.")
         # Warmup idempotente (una vez por proceso): quien llama como
         # librería no pasa por main(), que ya precalienta.
         _asegurar_precalentado_flota()
@@ -662,7 +665,11 @@ def _crear_parser() -> argparse.ArgumentParser:
         flags = [flag] if nombre.startswith("pit_") else [flag, "--pit-" + flag[2:]]
         if nombre == "d_umbral_parada":
             flags.append("--pit-umbral-parada")
-        if isinstance(campo.default, bool):
+        if nombre == "plan_compuestos":
+            parser.add_argument(*flags, dest=nombre, nargs="*", choices=campo.metadata["ui"])
+        elif nombre == "compuesto_inicial":
+            parser.add_argument(*flags, dest=nombre, choices=campo.metadata["ui"])
+        elif isinstance(campo.default, bool):
             negativo = "--sin-cambio-ruedas" if nombre == "cambio_ruedas" else "--sin-reparar"
             grupo = parser.add_mutually_exclusive_group()
             grupo.add_argument(*flags, dest=nombre, action="store_true", default=None)
@@ -929,9 +936,16 @@ def main(argv: list[str] | None = None) -> int:
         print("Aviso (--resume): --tam-heat difiere del guardado; se usa lo guardado.")
     if tam_heat is not None and (args.evaluacion_lote or args.legacy or args.trayectoria):
         parser.error("--tam-heat requiere observación v4 y evaluación escalar sin trayectoria.")
+    if "plan_compuestos" in ajustes_pits:
+        try:
+            ajustes_pits["plan_compuestos"] = validar_plan_compuestos(ajustes_pits["plan_compuestos"])
+        except ValueError as exc:
+            parser.error(str(exc))
     valores_pits = HiperparametrosPits()
     if args.evaluacion_lote and any(
-        valor != getattr(valores_pits, nombre) for nombre, valor in ajustes_pits.items()
+        valor != getattr(valores_pits, nombre)
+        for nombre, valor in ajustes_pits.items()
+        if nombre not in ("compuesto_inicial", "plan_compuestos")
     ):
         parser.error("La estrategia de pits configurable requiere evaluación escalar.")
     kwargs_ambiente.update(ajustes_engine)

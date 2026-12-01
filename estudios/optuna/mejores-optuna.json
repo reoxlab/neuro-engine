@@ -1,0 +1,131 @@
+{
+  "fase": 2,
+  "trial": 7,
+  "piloto": false,
+  "semillas": [
+    42,
+    7
+  ],
+  "hiperparametros": {
+    "engine": {
+      "tam_poblacion": 189,
+      "p_mut": 0.5037730569308448,
+      "sigma_ini": 0.3823578083758222,
+      "sigma_fin": 0.14297139859382033,
+      "decaimiento": "lineal",
+      "torneo_k": 8,
+      "n_elites": 2,
+      "n_exploradores": 3,
+      "sigma_explorador": 0.9572945172741865,
+      "escala_ini": 0.6838380332992077,
+      "n_oculta": 6,
+      "coef_a": 1.0,
+      "coef_b": 46.484882617128655,
+      "coef_c": 404.06018978220845,
+      "coef_d": 95.01056347656352,
+      "bonus_vuelta": 871.4605901877177,
+      "stall_pasos": 394,
+      "stall_avance_min": 2.4238596613280707
+    },
+    "pits": {
+      "pit_umbral_desgaste": 0.7822032461394688,
+      "pit_consumo_vuelta": 18.731401177720716,
+      "pit_margen_combustible": 13.388384977349666,
+      "d_umbral_parada": 0.7157368967662603,
+      "pit_ventana_decision": 124.96722017132812,
+      "gas_objetivo_frac": 0.9480456499617467,
+      "cambio_ruedas": true,
+      "reparar_en_parada": false
+    },
+    "sesion": {
+      "pista": "monaco",
+      "generaciones": 6,
+      "semilla": 42,
+      "tam_heat": 18,
+      "max_pasos": 10747
+    }
+  },
+  "duracion_s": 3145.8952729239827,
+  "objetivo": 6500.426369808565,
+  "validacion": [
+    {
+      "semilla": 42,
+      "objetivo": 6370.57702971413,
+      "etapa_a": {
+        "mejor_aptitud": 6370.57702971413,
+        "generaciones": 6,
+        "max_pasos": 10747,
+        "tam_heat": 18,
+        "evaluaciones": 2,
+        "finalistas_ultima_generacion": 96
+      }
+    },
+    {
+      "semilla": 7,
+      "objetivo": 6630.275709903,
+      "etapa_a": {
+        "mejor_aptitud": 6630.275709903,
+        "generaciones": 6,
+        "max_pasos": 10747,
+        "tam_heat": 18,
+        "evaluaciones": 2,
+        "finalistas_ultima_generacion": 99
+      }
+    }
+  ],
+  "confirmacion": {
+    "semilla": 42,
+    "duracion_s": 6949.4349269500235,
+    "etapas": [
+      {
+        "mejor_aptitud": 6544.2902244259185,
+        "generaciones": 6,
+        "max_pasos": 10747,
+        "tam_heat": 18,
+        "evaluaciones": 2,
+        "finalistas_ultima_generacion": 57
+      },
+      {
+        "mejor_aptitud": 7651.407781091748,
+        "generaciones": 6,
+        "max_pasos": 12000,
+        "tam_heat": 10,
+        "evaluaciones": 2,
+        "finalistas_ultima_generacion": 109
+      },
+      {
+        "mejor_aptitud": 9967.842758202993,
+        "generaciones": 6,
+        "max_pasos": 18000,
+        "tam_heat": 20,
+        "evaluaciones": 3,
+        "finalistas_ultima_generacion": 148
+      }
+    ],
+    "pistas": {
+      "monaco": {
+        "finalistas": 86,
+        "aptitud_media": 822.9326094603153,
+        "mejor_aptitud": 2762.509369651849
+      },
+      "spa": {
+        "finalistas": 19,
+        "aptitud_media": 630.5764400839751,
+        "mejor_aptitud": 2340.0718606616856
+      },
+      "silverstone": {
+        "finalistas": 31,
+        "aptitud_media": 625.7275050328616,
+        "mejor_aptitud": 2344.1922236317478
+      }
+    },
+    "media_pistas": 693.0788515257174,
+    "baseline_v4": {
+      "pista": "monaco",
+      "mejor_aptitud": 3466.4256624658838,
+      "genomas_con_vuelta": 61,
+      "total_genomas": 200,
+      "finalistas_corto_10_vueltas": 4
+    }
+  }
+}

@@ -17,36 +17,51 @@ precipitación (referencia de Francisco 2026-11-30: lluvia típica → μ
     f_nieve(s)  = PISO_NIEVE  + (1 - PISO_NIEVE)  * exp(-K_NIEVE * s)
     f_clima(p, s) = min(f_lluvia(p), f_nieve(s))
 
-con ``PISO_LLUVIA = 0.5``, ``K_LLUVIA = 0.4`` por (mm/h)⁻¹,
-``PISO_NIEVE = 0.25`` y ``K_NIEVE = 1.0`` por (mm/h)⁻¹. En seco
-(p = s = 0) ambos factores valen exactamente 1.0.
+con ``PISO_LLUVIA = 0.58243729702558``,
+``K_LLUVIA = 0.633731443097908`` por (mm/h)⁻¹,
+``PISO_NIEVE = 0.29783727202505`` y ``K_NIEVE = 1.92759826906181``
+por (mm/h)⁻¹. En seco (p = s = 0) ambos factores valen exactamente 1.0.
 
-Calibración (valores exactos de estas constantes)
--------------------------------------------------
-Lluvia (piso 0.5, K = 0.4):
+Calibración M1 — opción B (decisión de Francisco 2026-12-01)
+-------------------------------------------------------------
+Banda ESTRICTA en todo el intervalo típico: lluvia f ∈ [0.6, 0.7] en
+p ∈ [2, 5] mm/h y nieve f ∈ [0.3, 0.4] en s ∈ [1, 3] mm/h. Las
+constantes quedan DETERMINADAS por el requisito: cada par (piso, K)
+resuelve un sistema 2×2 con los dos bordes de banda como anclas
+(f(2) = 0.7 y f(5) = 0.6 en lluvia; f(1) = 0.4 y f(3) = 0.3 en nieve),
+resuelto con mpmath a 50 dígitos:
+
+    lluvia: PISO_LLUVIA = 0.58243729702558, K_LLUVIA = 0.633731443097908
+    nieve:  PISO_NIEVE  = 0.29783727202505, K_NIEVE  = 1.92759826906181
+
+Como f es monótona decreciente, los extremos de la banda son los bordes
+del intervalo: la banda se cumple en TODO el intervalo, no solo en el
+centro (verificado en malla densa de 1001 puntos: lluvia en [2, 5] entre
+0.600 y 0.700; nieve en [1, 3] entre 0.300 y 0.400).
+
+Corrección a la nota anterior: la afirmación de que un decaimiento
+exponencial con piso NO puede cumplir la banda estricta era FALSA (la
+revisión Hydrogen lo señaló): sí existe, y es esta. La opción A
+(conservar las constantes viejas y corregir los intervalos a
+[2.29, 4.02] / [1.61, 2.71] mm/h) quedó descartada por la decisión.
+
+Consecuencia: los pisos suben respecto a la calibración anterior
+(lluvia 0.5 → 0.58243729702558; nieve 0.25 → 0.29783727202505); es lo
+que exige la banda estricta. Valores de referencia: lluvia 3 mm/h →
+0.645 (antes 0.651); nieve 2 mm/h → 0.313 (antes 0.351).
+
+Lluvia (piso 0.58243729702558, K = 0.633731443097908):
 
     p (mm/h)    0     1     2     3     4     5    10    20
-    f         1.000 0.835 0.725 0.651 0.601 0.568 0.509 0.500
+    f         1.000 0.804 0.700 0.645 0.616 0.600 0.583 0.582
 
-Nieve (piso 0.25, K = 1.0):
+Nieve (piso 0.29783727202505, K = 1.92759826906181):
 
     s (mm/h)    0     1    1.5    2    2.5    3     5
-    f         1.000 0.526 0.417 0.351 0.312 0.287 0.255
-
-Nota sobre las bandas de referencia: un decaimiento exponencial con piso
-fijo NO puede mantener el factor dentro de [0.6, 0.7] en todo el intervalo
-2–5 mm/h y a la vez bajar a 0.7 ya en 2 mm/h (bajar 0.3 en los primeros
-2 mm/h y solo 0.1 más en los 3 siguientes exige un codo que la exponencial
-no tiene; lo mismo vale para la nieve en 1–3 mm/h con piso 0.25). Por eso
-la calibración se ancla en el CENTRO del rango típico: lluvia 3 mm/h →
-0.65 (centro de 0.6–0.7) y nieve 2 mm/h → 0.35 (centro de 0.3–0.4); la
-banda 0.6–0.7 se cumple en lluvia 2–4 mm/h (a 5 mm/h el factor es 0.57,
-ya cerca del piso) y la banda 0.3–0.4 en nieve 1.5–2.5 mm/h. Si Francisco
-quiere la banda estricta en todo el intervalo, la forma habría que
-cambiarla (p. ej. racional con saturación), no solo la constante.
+    f         1.000 0.400 0.337 0.313 0.304 0.300 0.298
 
 Combinación lluvia + nieve: se toma el MÍNIMO, no el producto. Si nieva,
-la nieve manda (el producto 0.35 * 0.65 ≈ 0.23 quedaría por debajo del
+la nieve manda (el producto 0.645 * 0.313 ≈ 0.20 quedaría por debajo del
 piso de nieve y contaría dos veces el mismo agua). En seco el mínimo es
 1.0.
 
@@ -96,13 +111,13 @@ import numpy as np
 from numba import njit
 
 #: Piso del factor de fricción con lluvia (adimensional).
-PISO_LLUVIA: float = 0.5
+PISO_LLUVIA: float = 0.58243729702558
 #: Constante de decaimiento del factor de lluvia, por (mm/h)⁻¹.
-K_LLUVIA: float = 0.4
+K_LLUVIA: float = 0.633731443097908
 #: Piso del factor de fricción con nieve (adimensional).
-PISO_NIEVE: float = 0.25
+PISO_NIEVE: float = 0.29783727202505
 #: Constante de decaimiento del factor de nieve, por (mm/h)⁻¹.
-K_NIEVE: float = 1.0
+K_NIEVE: float = 1.92759826906181
 #: Constante de decaimiento de la visibilidad con nieve, por (mm/h)⁻¹.
 K_VISIBILIDAD: float = 0.35
 #: Amplitud del ruido de rayo por mm/h de lluvia, en metros.
@@ -113,7 +128,7 @@ AMPLITUD_RUIDO_MAX: float = 3.0
 
 @njit(cache=True)
 def factor_mu_lluvia(precip_mm_h: float) -> float:
-    """Factor de fricción μ con lluvia (1.0 en seco, piso 0.5).
+    """Factor de fricción μ con lluvia (1.0 en seco, piso 0.58243729702558).
 
     ``PISO_LLUVIA + (1 - PISO_LLUVIA) * exp(-K_LLUVIA * p)``; continuo y
     monótono decreciente en ``p``. Valores negativos se tratan como 0.
@@ -124,7 +139,7 @@ def factor_mu_lluvia(precip_mm_h: float) -> float:
 
 @njit(cache=True)
 def factor_mu_nieve(nieve_mm_h: float) -> float:
-    """Factor de fricción μ con nieve (1.0 en seco, piso 0.25).
+    """Factor de fricción μ con nieve (1.0 en seco, piso 0.29783727202505).
 
     ``PISO_NIEVE + (1 - PISO_NIEVE) * exp(-K_NIEVE * s)``; continuo y
     monótono decreciente en ``s``. Valores negativos se tratan como 0.

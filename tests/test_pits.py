@@ -177,7 +177,7 @@ class TestLimiteVelocidadPits(unittest.TestCase):
 
 
 class TestParadaPits(unittest.TestCase):
-    """Tiempo de parada: recarga por caudal + cambio de llantas."""
+    """Tiempo de parada: recarga y cambio de llantas en paralelo."""
 
     def _env_en_box(self, F: float, W: float) -> Coches:
         env = Coches(pista=pista_monaco(), max_pasos=60000)
@@ -189,11 +189,11 @@ class TestParadaPits(unittest.TestCase):
         env._s_ultimo = 0.0
         return env
 
-    def test_tiempo_parada_es_recarga_mas_llantas(self) -> None:
-        """De 20 a 120 kg a 12 kg/s + 2.5 s de llantas ~= 10.8 s."""
+    def test_tiempo_parada_es_maximo_de_recarga_y_llantas(self) -> None:
+        """Cargar 100 kg toma 2.5 s y las llantas se cambian en 2 s."""
         env = self._env_en_box(F=20.0, W=0.5)
         estimado = env.tiempo_parada_estimado()
-        self.assertAlmostEqual(estimado, 100.0 / 12.0 + 2.5, places=9)
+        self.assertAlmostEqual(estimado, max(100.0 / 40.0, 2.0), places=9)
         env.iniciar_parada()
         pasos_ini = env.pasos
         x0, y0 = env.x, env.y
@@ -205,34 +205,35 @@ class TestParadaPits(unittest.TestCase):
         self.assertFalse(env.en_parada)
         self.assertEqual(env.paradas_pits, 1)
         t_real = (env.pasos - pasos_ini) * env.DT
-        self.assertAlmostEqual(t_real, estimado, delta=0.1)
+        self.assertEqual(t_real, estimado)
         self.assertAlmostEqual(env.combustible, env.F_max, places=9)
         self.assertAlmostEqual(env.desgaste, 1.0, places=9)
 
     def test_recarga_progresiva_por_caudal(self) -> None:
-        """Durante el repostaje F sube ~12 kg por segundo, no de golpe."""
+        """Durante el servicio se cargan 40 kg en el primer segundo."""
         env = self._env_en_box(F=20.0, W=1.0)
         env.iniciar_parada()
         for _ in range(60):  # 1 s de repostaje
             env.paso((0.0, env.v_max))
-        self.assertAlmostEqual(env.combustible, 20.0 + 12.0, delta=0.5)
-        self.assertEqual(env._parada_fase, "repostaje")
+        self.assertAlmostEqual(env.combustible, 60.0, places=9)
+        self.assertEqual(env._parada_fase, "servicio")
 
     def test_sin_repostaje_solo_llantas(self) -> None:
-        """Con el tanque lleno la parada dura solo los 2.5 s de llantas."""
+        """Con el tanque lleno la parada dura solo los 2 s de llantas."""
         env = self._env_en_box(F=120.0, W=0.4)
-        self.assertAlmostEqual(env.tiempo_parada_estimado(), 2.5)
+        self.assertAlmostEqual(env.tiempo_parada_estimado(), 2.0)
         env.iniciar_parada()
         pasos_ini = env.pasos
         while env.en_parada and env.pasos - pasos_ini < 5000:
             env.paso((0.0, env.v_max))
         t_real = (env.pasos - pasos_ini) * env.DT
-        self.assertAlmostEqual(t_real, 2.5, delta=0.1)
+        self.assertEqual(t_real, 2.0)
         self.assertAlmostEqual(env.desgaste, 1.0, places=9)
 
     def test_parada_no_dispara_estancamiento(self) -> None:
-        """Una parada de ~11 s no marca estancado (el stall no corre en pits)."""
+        """El contador de estancamiento se reinicia durante el servicio."""
         env = self._env_en_box(F=20.0, W=0.5)
+        env.stall_pasos = 60
         env.iniciar_parada()
         for _ in range(2000):
             if not env.en_parada:
@@ -464,24 +465,32 @@ class TestDanoPorChoques(unittest.TestCase):
         self.assertEqual(env.pasos, pasos0)
 
     def test_parada_con_reparacion(self) -> None:
-        """Con D = 0.5 y tanque lleno la parada dura 5.0 s de reparación +
-        2.5 s de llantas = 7.5 s, y al final D = 0."""
+        """Comprueba los efectos de las tres tareas cuando la reparación domina."""
         env = Coches(pista=pista_monaco(), max_pasos=60000)
         env.reset(seed=1)
-        env.dano = 0.5
+        env.dano = 0.9
+        env.combustible = 20.0
+        env.desgaste = 0.4
         x, y, rumbo = env.punto_en_pits(0.0)
         env.x, env.y, env.posicion, env.rumbo = x, y, (x, y), rumbo
         env._s_ultimo = 0.0
-        self.assertAlmostEqual(env.tiempo_parada_estimado(), 5.0 + 2.5)
+        estimado = env.tiempo_parada_estimado()
+        self.assertAlmostEqual(estimado, 3.6)
         env.iniciar_parada()
-        self.assertEqual(env._parada_fase, "reparacion")
+        self.assertEqual(env._parada_fase, "servicio")
         pasos_ini = env.pasos
+        for _ in range(120):
+            env.paso((0.0, env.v_max))
+        self.assertTrue(env.en_parada)
+        self.assertEqual(env.desgaste, 1.0)
+        self.assertEqual(env.dano, 0.9)
+        self.assertAlmostEqual(env.combustible, 100.0, places=9)
         while env.en_parada and env.pasos - pasos_ini < 5000:
             env.paso((0.0, env.v_max))
         self.assertFalse(env.en_parada)
         self.assertEqual(env.paradas_pits, 1)
         t_real = (env.pasos - pasos_ini) * env.DT
-        self.assertAlmostEqual(t_real, 7.5, delta=0.1)
+        self.assertEqual(t_real, estimado)
         self.assertEqual(env.dano, 0.0)
         self.assertAlmostEqual(env.desgaste, 1.0, places=9)
 
@@ -549,14 +558,14 @@ class TestMuroV1(unittest.TestCase):
         self.assertEqual(dec["compuesto"], "medio")
 
     def test_decidir_muro_con_dano(self) -> None:
-        """D = 0.8: llama a pits con 8.0 s de reparación (k_rep·D)."""
+        """D = 0.8: llama a pits con 3.2 s de reparación (k_rep·D)."""
         env = Coches(pista=pista_monaco())
         env.reset(seed=1)
         env.dano = 0.8
         env.colocar_en(env.pista.longitud_total - 40.0)
         dec = env.decidir_muro()
         self.assertTrue(dec["llamar_pits"])
-        self.assertAlmostEqual(dec["tiempo_reparacion_s"], 8.0)
+        self.assertAlmostEqual(dec["tiempo_reparacion_s"], 3.2)
 
 
 if __name__ == "__main__":

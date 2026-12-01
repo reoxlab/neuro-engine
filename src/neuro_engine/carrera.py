@@ -28,7 +28,7 @@ from .clima import vector_viento_base
 from .clima_pistas import muestra_clima
 from .colisiones import ANCHO_AUTO, LARGO_AUTO, obb_vs_obb
 from .flota import Flota
-from .hiperparametros import ENGINE_DEFECTO
+from .hiperparametros import ENGINE_DEFECTO, HiperparametrosPits
 from .pista import Pista
 from .viento import CampoViento
 
@@ -74,6 +74,7 @@ class Carrera:
         coef_d: float = ENGINE_DEFECTO.coef_d,
         bonus_vuelta: float = ENGINE_DEFECTO.bonus_vuelta,
         pits: dict | None = None,
+        pits_por_auto: list[dict] | None = None,
         **ajustes_coches,
     ) -> None:
         """Crea la carrera y coloca los autos en parrilla.
@@ -85,11 +86,15 @@ class Carrera:
             coef_c: Puntos por ganar el heat.
             coef_d: Puntos que se descuentan por choque.
             bonus_vuelta: Puntos por vuelta completada.
-            pits: Estrategia del muro que se aplica a todos los coches.
+            pits: Estrategia común del muro.
+            pits_por_auto: Ajustes de pits por genoma, en orden de parrilla.
+                Se aplican sobre la estrategia común y los ajustes directos.
+                Con None se conserva la configuración común.
             ajustes_coches: Opciones adicionales de Coches, incluidos umbrales.
             pista: Circuito cerrado sobre el cual corren los autos.
-            genomas: Un genoma v4 de 98 parámetros por auto. Los genomas
-                de versiones anteriores se adaptan con pesos nuevos a cero.
+            genomas: Un genoma por auto. Se infiere el número de salidas de
+                su longitud. Se puede indicar n_salidas en ajustes_coches.
+                Los lotes homogéneos comparten una sola configuración de red.
             max_pasos: Límite de pasos por episodio de cada auto.
             semilla: Semilla de los resets (misma para todos los autos;
                 la carrera es determinista dados los genomas).
@@ -161,6 +166,23 @@ class Carrera:
         # Cada auto recibe su índice como base de semilla de ruido: todos
         # resetean con la misma semilla de episodio, pero el ruido de los
         # rayos es distinto por auto.
+        opciones = {**(pits or {}), **ajustes_coches}
+        if pits_por_auto is not None:
+            genomas = list(genomas)
+            if len(pits_por_auto) != len(genomas):
+                raise ValueError("pits_por_auto requiere una estrategia por genoma.")
+            for estrategia in pits_por_auto:
+                HiperparametrosPits(**estrategia)
+        if legacy:
+            n_entradas = 8
+        else:
+            combustible = opciones.get("combustible_en_obs", True)
+            n_entradas = (
+                8 + 2 * bool(opciones.get("viento_en_obs", True))
+                + bool(combustible)
+                + 2 * bool(combustible and opciones.get("trafico_en_obs", True))
+            )
+        longitud_tres = (n_entradas + 1) * n_oculta + 3 * (n_oculta + 1)
         self.coches: list[Coches] = [
             Coches(
                 pista=pista,
@@ -172,9 +194,10 @@ class Carrera:
                 semilla_ruido=i,
                 n_oculta=n_oculta, coef_a=coef_a, coef_b=coef_b,
                 coef_c=coef_c, coef_d=coef_d, bonus_vuelta=bonus_vuelta,
-                **{**(pits or {}), **ajustes_coches},
+                **{"n_salidas": 3 if np.size(g) == longitud_tres else 2, **opciones,
+                   **(pits_por_auto[i] if pits_por_auto is not None else {})},
             )
-            for i, _ in enumerate(genomas)
+            for i, g in enumerate(genomas)
         ]
         self.genomas: list[np.ndarray] = [
             c.adaptar_genoma(g) for c, g in zip(self.coches, genomas)
@@ -184,7 +207,21 @@ class Carrera:
         self.paso_num: int = 0
         self.tiempos_vuelta: list[list[float]] = [[] for _ in self.coches]
         self._paso_ultima_vuelta = [0] * len(self.coches)
-        self.usar_flota: bool = bool(usar_flota)
+        self.usar_flota: bool = (
+            bool(usar_flota)
+            and len({c.n_salidas for c in self.coches}) == 1
+            # La flota toma todos los parámetros de pits de una sola
+            # plantilla: con estrategias distintas por auto, escalar.
+            and (pits_por_auto is None or len({
+                (c.pit_umbral_desgaste, c.pit_consumo_vuelta,
+                 c.pit_margen_combustible, c.d_umbral_parada,
+                 c.pit_ventana_decision, c.gas_objetivo_frac,
+                 c.cambio_ruedas, c.reparar_en_parada, c.pit_caudal,
+                 c.pit_tiempo_llantas, c.k_rep, c.compuesto_inicial,
+                 c.plan_compuestos)
+                for c in self.coches
+            }) == 1)
+        )
         # Flota perezosa para el camino por lotes (se construye en el
         # primer paso_lote desde el estado actual de los coches).
         self._flota: Flota | None = None

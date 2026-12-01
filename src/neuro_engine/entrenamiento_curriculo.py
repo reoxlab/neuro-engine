@@ -9,6 +9,9 @@ import numpy as np
 
 from .ambientes.coches import N_PARAMETROS_V4
 from .entrenamiento_heats import MAX_PASOS_HEAT, SEMILLAS_REOXLAB, evaluar_poblacion_heats
+from .sonda_seleccion import (
+    SONDA_V6_MAX_PASOS, SONDA_V6_N_HEATS, SONDA_V6_TAM_HEAT, sondear_seleccion,
+)
 from .evolucion import (
     ConfigEvolucion, cargar_checkpoint, estadisticas_generacion, guardar_checkpoint,
     siguiente_generacion,
@@ -127,13 +130,22 @@ def entrenar_curriculo(
     return historial
 
 
-def exportar_escuderia(checkpoint: Path, salida: Path) -> Path:
+def exportar_escuderia(checkpoint: Path, salida: Path, *, metodo: str = "v5") -> Path:
     """Reevalúa el checkpoint final de C y devuelve el directorio exportado.
 
     Checkpoint es la ruta base sin extensión. Salida es un directorio nuevo.
-    Se usa la evaluación fija de v4 con semilla [42, 999], heats de 20 y
-    6000 pasos. Se ordena por aptitud descendente con el argsort original
-    y se guardan las primeras 100 filas con sus aptitudes.
+    Con metodo="v5" (por defecto) se usa la evaluación fija de v4 con
+    semilla [42, 999], heats de 20 y 6000 pasos; se ordena por aptitud
+    descendente con el argsort original y se guardan las primeras 100 filas
+    con sus aptitudes. Con metodo="v6" se sondea con la sonda de selección
+    v6 (3 heats de 18000 pasos) y se ordena por su regla (vueltas medias,
+    aptitud media, choques medios); se guardan además las medias de
+    vueltas, adelantamientos y choques por genoma exportado, junto con
+    `vueltas_minimas` y `es_finalista`, para distinguir un [4, 4, 4] de
+    un [6, 6, 0] sin reejecutar la sonda. En `escuderia.json` se guarda
+    además `tam_heat` y una nota que aclara qué es `mejor_aptitud` en
+    v6: la aptitud media del 1.º por vueltas medias en 3 heats de 18000
+    pasos, no comparable con la de v5 (un heat de 6000 pasos).
     """
     poblacion, generacion, _, meta = cargar_checkpoint(checkpoint)
     if (meta.get("fase") != 3 or meta.get("etapa") != "C"
@@ -144,23 +156,50 @@ def exportar_escuderia(checkpoint: Path, salida: Path) -> Path:
     if salida.exists():
         raise FileExistsError(f"El directorio de exportación ya existe: {salida}")
 
-    aptitudes = evaluar_poblacion_heats(
-        poblacion, semilla_generacion=np.random.SeedSequence([42, 999]),
-        colisiones=True, max_pasos=MAX_PASOS_HEAT,
-    )
-    orden = np.argsort(-aptitudes)[:100]
+    if metodo == "v5":
+        aptitudes = evaluar_poblacion_heats(
+            poblacion, semilla_generacion=np.random.SeedSequence([42, 999]),
+            colisiones=True, max_pasos=MAX_PASOS_HEAT,
+        )
+        orden = np.argsort(-aptitudes)[:100]
+        aptitudes_exportadas = aptitudes[orden]
+        extras = {}
+        meta_sonda = {}
+    elif metodo == "v6":
+        resultado = sondear_seleccion(poblacion)
+        orden = resultado.orden[:100]
+        aptitudes_exportadas = resultado.aptitud_media[orden]
+        extras = {
+            "vueltas_medias": resultado.vueltas_medias[orden],
+            "adelantamientos_medios": resultado.adelantamientos_medios[orden],
+            "choques_medios": resultado.choques_medios[orden],
+            "vueltas_minimas": resultado.vueltas_minimas[orden],
+            "es_finalista": resultado.es_finalista[orden],
+        }
+        meta_sonda = {
+            "sonda": "v6", "n_heats": SONDA_V6_N_HEATS,
+            "max_pasos": SONDA_V6_MAX_PASOS, "tam_heat": SONDA_V6_TAM_HEAT,
+            "semillas": resultado.semillas,
+            "mejor_aptitud_nota": (
+                "Aptitud media del 1.º por vueltas medias en 3 heats de "
+                "18000 pasos; no comparable con la mejor_aptitud de v5 "
+                "(un heat de 6000 pasos)."),
+        }
+    else:
+        raise ValueError("Metodo de exportación desconocido: " + repr(metodo) + ".")
     metadatos = {
         "version_formato": 1, "nombre": "ReoxLab", "pista": "monaco",
         "semilla": 42, "generaciones": generacion, "combustible_kg": 120.0,
         "compuesto": "medio", "pits_activo": True, "muro": "reglas-v1",
-        "n_parametros": N_PARAMETROS_V4, "mejor_aptitud": float(aptitudes[orden[0]]),
+        "n_parametros": N_PARAMETROS_V4, "mejor_aptitud": float(aptitudes_exportadas[0]),
+        **meta_sonda,
     }
     salida.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=salida.parent) as temporal:
         carpeta = Path(temporal) / "ReoxLab"
         carpeta.mkdir()
         np.savez_compressed(carpeta / "genomas.npz", genomas=poblacion[orden],
-                            aptitudes=aptitudes[orden])
+                            aptitudes=aptitudes_exportadas, **extras)
         (carpeta / "escuderia.json").write_text(
             json.dumps(metadatos, ensure_ascii=False, indent=2), encoding="utf-8",
         )

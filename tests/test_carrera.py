@@ -8,6 +8,22 @@ from neuro_engine.carrera import Carrera
 from neuro_engine.pista import pista_por_defecto
 
 
+def test_usar_flota_exige_misma_estrategia_pits():
+    """Comprueba que pits_por_auto distinto por auto fuerza el camino escalar.
+
+    La flota toma los parámetros de pits de una sola plantilla: con dos
+    caudales distintos usa escalar; con la misma estrategia, flota.
+    """
+    pista = pista_por_defecto()
+    genomas = np.zeros((2, N_PARAMETROS_V4))
+    misma = Carrera(pista, genomas, usar_flota=True,
+                  pits_por_auto=[{"pit_caudal": 40.0}, {"pit_caudal": 40.0}])
+    assert misma.usar_flota
+    distinta = Carrera(pista, genomas, usar_flota=True,
+                     pits_por_auto=[{"pit_caudal": 40.0}, {"pit_caudal": 30.0}])
+    assert not distinta.usar_flota
+
+
 def test_gaps_por_indice_de_parrilla():
     """Comprueba los gaps de dos autos con el líder fuera del índice cero."""
     carrera = Carrera(pista_por_defecto(), np.zeros((2, N_PARAMETROS_V4)))

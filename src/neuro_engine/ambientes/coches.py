@@ -3,6 +3,7 @@
 import math
 from typing import Any
 import numpy as np
+from numba import njit
 
 from ..ambiente import Ambiente, sigmoid_estable
 from ..pista import Pista, R_MAX_FACTOR, pista_por_defecto
@@ -14,7 +15,11 @@ from ..colisiones import (
 )
 from ..rayos import rayos_sphere_tracing
 from ..hiperparametros import (
-    ANCHOS_OCULTOS, ENGINE_DEFECTO, PITS_DEFECTO, HiperparametrosPits, validar_tope,
+    ANCHOS_OCULTOS, COMPUESTOS, ENGINE_DEFECTO, PITS_DEFECTO, HiperparametrosPits,
+    validar_compuesto, validar_plan_compuestos, validar_tope,
+)
+from ..muro_v3 import (
+    aplicar_decision_muro, construir_arboles, decidir_muro_v3, validar_muro_v3,
 )
 from ..red import Red, offsets_capas
 from ..viento import CampoViento
@@ -33,7 +38,54 @@ N_PARAMETROS_V3: int = 86  # red 11 -> 6 -> 2 (observacion v3, con viento y comb
 
 
 N_PARAMETROS_V4: int = 98
+N_PARAMETROS_V5: int = 105
+
+Accion = tuple[float, float] | tuple[float, float, float]
 ALCANCE_TRAFICO: float = 60.0
+
+
+@njit(cache=True)
+def integrar_pedales(v, u, b, dt, a_motor, a_freno, a_agarre, reversa):
+    """Devuelve la velocidad en m/s tras aplicar los pedales durante dt segundos.
+
+    v es la velocidad inicial en m/s. u y b son fracciones en [0, 1].
+    a_motor y a_freno son las aceleraciones máximas en m/s² a masa actual.
+    a_agarre limita el freno según adherencia y daño. Con reversa habilitada
+    se engrana marcha atrás al sostener b >= 0.99 a 0.1 m/s o menos.
+    Al soltar el freno a fondo, el freno parcial se opone a la marcha atrás.
+    El arrastre y los límites de velocidad se aplican después.
+    """
+    frenada = min(b * a_freno, a_agarre)
+    if reversa and b >= 0.99 and v <= 0.1:
+        return min(0.0, v) - frenada * dt
+    v_motor = v + u * a_motor * dt
+    if v_motor >= 0.0:
+        return max(0.0, v_motor - frenada * dt)
+    return min(0.0, v_motor + frenada * dt)
+
+
+def expandir_genoma_a_v5(
+    genoma, n_entradas: int = 13, n_oculta: int = ENGINE_DEFECTO.n_oculta,
+) -> np.ndarray:
+    """Añade una salida de freno al genoma plano de una red con dos salidas.
+
+    n_entradas y n_oculta indican el ancho de la entrada y la capa oculta.
+    Con 13 entradas y 6 ocultas recibe 98 parámetros y devuelve 105.
+    Conserva la capa oculta y las columnas y sesgos existentes.
+    El freno recibe pesos cero y sesgo −6, de modo que su valor inicial
+    sea aproximadamente 0.0025 en vez del medio pedal que daría sesgo cero.
+    """
+    anterior = np.asarray(genoma, dtype=np.float64)
+    inicio = (n_entradas + 1) * n_oculta
+    n_anterior = inicio + 2 * (n_oculta + 1)
+    if anterior.shape != (n_anterior,):
+        raise ValueError(f"Se esperaba un genoma de {n_anterior} parámetros: {anterior.shape}.")
+    nuevo = np.zeros(n_anterior + n_oculta + 1, dtype=np.float64)
+    nuevo[:inicio] = anterior[:inicio]
+    nuevo[inicio:-3].reshape(n_oculta, 3)[:, :2] = anterior[inicio:-2].reshape(n_oculta, 2)
+    nuevo[-3:-1] = anterior[-2:]
+    nuevo[-1] = -6.0
+    return nuevo
 
 
 def expandir_genoma_a_v4(genoma) -> np.ndarray:
@@ -173,11 +225,12 @@ class Coches(Ambiente):
 
     Pits (v3, 2026-11-30): carril paralelo a la recta de meta (``s`` en
     ``[L-50, 50]``, box en ``s=0``), límite 60 km/h, parada con repostaje
-    por caudal (12 kg/s) + cambio de llantas (2.5 s, ``W -> 1.0``) +
-    reparación proporcional al daño, decisión por reglas (``F < 30 kg`` o
+    por caudal (40 kg/s), cambio de llantas (2 s, ``W -> 1.0``) y
+    reparación en paralelo proporcional al daño, decisión por reglas (``F < 30 kg`` o
     ``W < 0.6`` o ``D >= 0.7``) cerca de la entrada. Daño ``D`` en ``[0, 1]``
     por choques (proporcional a ``m·|Δv|``), degrada frenado, giro y
-    velocidad máxima; ``D >= 1.0`` retira el auto. Solo compuesto medio.
+    velocidad máxima; ``D >= 1.0`` retira el auto. El muro selecciona el
+    compuesto para cada parada según el plan de stints.
     """
 
     nombre: str = "coches"
@@ -201,15 +254,13 @@ class Coches(Ambiente):
     C2_DEFECTO: float = 0.002  # kg·s/m²
     K_RODADURA_DEFECTO: float = 0.015  # adimensional (~0.15 m/s² sin combustible)
     K_DESGASTE_DEFECTO: float = 0.002  # 1/s
-    K_COMP_DEFECTO: float = 1.0  # compuesto medio por defecto
-    MU_COMPUESTO_DEFECTO: float = 1.0  # agarre normalizado del compuesto
     # Pits (v3, 2026-11-30): carril paralelo a la recta de meta, límite de
     # velocidad F1 (60 km/h), parada con recarga por caudal + cambio de
     # llantas, decisión por umbrales (sin IA estratega: el «muro» con
     # árboles de decisión es v3). Stint ~5 vueltas en Mónaco.
     PIT_V_MAX_DEFECTO: float = 60.0 / 3.6  # 16.666... m/s (60 km/h)
-    PIT_CAUDAL_DEFECTO: float = 12.0  # kg/s de recarga de combustible
-    PIT_TIEMPO_LLANTAS_DEFECTO: float = 2.5  # s, cambio de llantas (W -> 1.0)
+    PIT_CAUDAL_DEFECTO: float = PITS_DEFECTO.pit_caudal  # kg/s de recarga de combustible
+    PIT_TIEMPO_LLANTAS_DEFECTO: float = PITS_DEFECTO.pit_tiempo_llantas  # s, cambio de llantas (W -> 1.0)
     PIT_LONG_ENTRADA_DEFECTO: float = 50.0  # m de carril antes de s=0
     PIT_LONG_SALIDA_DEFECTO: float = 50.0  # m de carril después de s=0
     PIT_SEMIANCHO_DEFECTO: float = 3.0  # m, semiancho del carril de pits
@@ -223,7 +274,7 @@ class Coches(Ambiente):
     # parada obligada, D >= 1.0 retiro. Reparación proporcional al daño.
     DANO_K_DEFECTO: float = 0.5  # ΔD = k_dano·(m·|Δv|)/(m_ref·v_max)
     DANO_K_FUGA_DEFECTO: float = 0.1  # ΔF = -k_fuga·ΔD·F (fuga por choque)
-    DANO_K_REP_DEFECTO: float = 10.0  # s de reparación por D = 1.0
+    DANO_K_REP_DEFECTO: float = PITS_DEFECTO.k_rep  # s de reparación por D = 1.0
     DANO_UMBRAL_PARADA_DEFECTO: float = PITS_DEFECTO.d_umbral_parada  # D >= 0.7 -> parada obligada
     DANO_UMBRAL_RETIRO_DEFECTO: float = 1.0  # D >= 1.0 -> retiro (DNF)
     DANO_DEGRADA_FRENO_DEFECTO: float = 0.5  # frenado x (1 - 0.5·D)
@@ -291,8 +342,6 @@ class Coches(Ambiente):
         c2: float = C2_DEFECTO,
         k_rodadura: float = K_RODADURA_DEFECTO,
         k_desgaste: float = K_DESGASTE_DEFECTO,
-        k_comp: float = K_COMP_DEFECTO,
-        mu_compuesto: float = MU_COMPUESTO_DEFECTO,
         pit_v_max: float = PIT_V_MAX_DEFECTO,
         pit_caudal: float = PIT_CAUDAL_DEFECTO,
         pit_tiempo_llantas: float = PIT_TIEMPO_LLANTAS_DEFECTO,
@@ -315,10 +364,15 @@ class Coches(Ambiente):
         pits_activo: bool = True,
         trafico_en_obs: bool = True,
         *,
+        compuesto: str = "medio",
+        compuesto_inicial: str | None = None,
+        plan_compuestos: tuple[str, ...] | list[str] = (),
         n_oculta: int = ENGINE_DEFECTO.n_oculta,
+        n_salidas: int | None = None,
         gas_objetivo_frac: float = PITS_DEFECTO.gas_objetivo_frac,
         cambio_ruedas: bool = PITS_DEFECTO.cambio_ruedas,
         reparar_en_parada: bool = PITS_DEFECTO.reparar_en_parada,
+        muro: str = "v1",
         coef_a: float = ENGINE_DEFECTO.coef_a,
         coef_b: float = ENGINE_DEFECTO.coef_b,
         coef_c: float = ENGINE_DEFECTO.coef_c,
@@ -326,13 +380,18 @@ class Coches(Ambiente):
     ) -> None:
         """Inicializa el ambiente de coches y precalcula los muros de la pista.
 
+        Devuelve None. Lanza ValueError si el muro es desconocido o se excede el tope.
+
         Args:
             pista: Circuito cerrado sobre el cual conduce el agente. Si es
                 ``None``, se utiliza ``pista_por_defecto()``.
             n_oculta: Neuronas en la capa oculta.
+            n_salidas: 3 con pedales separados o 2 con velocidad objetivo.
+                Por defecto se usan 3, salvo con la observación legacy.
             gas_objetivo_frac: Fracción de la capacidad que se busca al repostar.
             cambio_ruedas: Si es True, se cambian ruedas en cada parada.
             reparar_en_parada: Si es True, se repara el daño durante la parada.
+            muro: Estrategia de pits, «v1» por reglas o «v3» por árboles.
             coef_a: Peso del progreso en metros.
             coef_b: Puntos por adelantamiento en un heat.
             coef_c: Puntos por victoria en un heat.
@@ -400,8 +459,10 @@ class Coches(Ambiente):
             k_rodadura: Resistencia adicional a la rodadura sin combustible
                 (adimensional; deceleración ``k_rodadura * g``).
             k_desgaste: Tasa base de desgaste de llantas en 1/s.
-            k_comp: Multiplicador de desgaste según compuesto (1.0 = medio).
-            mu_compuesto: Coeficiente de agarre normalizado del compuesto.
+            compuesto: Nombre del compuesto de salida en uso directo.
+            compuesto_inicial: Nombre de salida del entrenador. Si se indica,
+                prevalece sobre compuesto.
+            plan_compuestos: Nombres por parada. Vacío conserva el compuesto actual.
             pit_v_max: Límite de velocidad en el carril de pits en m/s (60 km/h).
             pit_caudal: Caudal de recarga de combustible en kg/s.
             pit_tiempo_llantas: Tiempo fijo de cambio de llantas en s (W -> 1.0).
@@ -519,8 +580,22 @@ class Coches(Ambiente):
         self.c2: float = float(c2)
         self.k_rodadura: float = float(k_rodadura)
         self.k_desgaste: float = float(k_desgaste)
-        self.k_comp: float = float(k_comp)
-        self.mu_compuesto: float = float(mu_compuesto)
+        # Valida TODOS los campos de pits al construir directo, no solo
+        # los de servicio: los umbrales también deben estar en rango
+        # (en v1 se aceptaban negativos; en v3 fallaban tarde).
+        HiperparametrosPits(
+            pit_umbral_desgaste=pit_umbral_desgaste,
+            pit_consumo_vuelta=pit_consumo_vuelta,
+            pit_margen_combustible=pit_margen_combustible,
+            d_umbral_parada=d_umbral_parada,
+            pit_ventana_decision=pit_ventana_decision,
+            gas_objetivo_frac=gas_objetivo_frac,
+            cambio_ruedas=cambio_ruedas,
+            reparar_en_parada=reparar_en_parada,
+            pit_caudal=pit_caudal,
+            pit_tiempo_llantas=pit_tiempo_llantas,
+            k_rep=k_rep,
+        )
         self.pit_v_max: float = float(pit_v_max)
         self.pit_caudal: float = float(pit_caudal)
         self.pit_tiempo_llantas: float = float(pit_tiempo_llantas)
@@ -540,6 +615,15 @@ class Coches(Ambiente):
         self.d_degrada_freno: float = float(d_degrada_freno)
         self.d_degrada_giro: float = float(d_degrada_giro)
         self.d_degrada_vmax: float = float(d_degrada_vmax)
+        validar_compuesto(compuesto)
+        self.compuesto_inicial = (
+            compuesto if compuesto_inicial is None else validar_compuesto(compuesto_inicial)
+        )
+        self.plan_compuestos = validar_plan_compuestos(plan_compuestos)
+        if muro not in ("v1", "v3"):
+            raise ValueError("El muro debe ser 'v1' o 'v3'.")
+        self.muro = muro
+        self._muro_compuesto = "medio"
         self.pits_activo: bool = bool(pits_activo)
         # Geometría del carril de pits (válida para cualquier pista: se
         # deriva solo de longitud_total, semiancho y s=0).
@@ -562,16 +646,20 @@ class Coches(Ambiente):
             + (1 if self.combustible_en_obs else 0)
             + (2 if self.trafico_en_obs else 0)
         )
-        validar_tope(n_oculta)
+        (validar_muro_v3 if self.muro == "v3" else validar_tope)(n_oculta)
         if n_oculta not in ANCHOS_OCULTOS:
             raise ValueError(f"n_oculta debe pertenecer a {ANCHOS_OCULTOS}.")
-        self.capas = [self.n_entradas, n_oculta, 2]
+        self.n_salidas = (2 if legacy else 3) if n_salidas is None else n_salidas
+        if self.n_salidas not in (2, 3):
+            raise ValueError("n_salidas debe ser 2 o 3.")
+        self.capas = [self.n_entradas, n_oculta, self.n_salidas]
+        self._estrategia_pits_inicial = {
+            "gas_objetivo_frac": gas_objetivo_frac,
+            "cambio_ruedas": cambio_ruedas,
+            "reparar_en_parada": reparar_en_parada,
+        }
         self.configurar_estrategia(
-            None, {
-                "gas_objetivo_frac": gas_objetivo_frac,
-                "cambio_ruedas": cambio_ruedas,
-                "reparar_en_parada": reparar_en_parada,
-            }, validar_pits=False,
+            None, self._estrategia_pits_inicial, validar_pits=False,
         )
         self.coef_a, self.coef_b, self.coef_c = coef_a, coef_b, coef_c
         if coef_d != ENGINE_DEFECTO.coef_d:
@@ -621,24 +709,44 @@ class Coches(Ambiente):
         self.reset()
 
     def configurar_estrategia(
-        self, n_oculta: int | None, pits: dict | None, *, validar_pits: bool = True,
+        self,
+        n_oculta: int | None,
+        pits: dict | None,
+        *,
+        validar_pits: bool = True,
+        n_salidas: int | None = None,
     ) -> None:
-        """Aplica el ancho oculto y las opciones del muro antes de evaluar.
+        """Aplica la configuración de red y del muro antes de evaluar.
 
-        Si n_oculta es None se conserva la red. Pits contiene los campos
-        que se modifican. Validar_pits permite conservar los umbrales
-        históricos del constructor. Devuelve None.
+        n_oculta y n_salidas conservan su valor al recibir None. pits
+        contiene los campos del muro que se modifican. validar_pits permite
+        conservar los umbrales históricos del constructor. Los servicios
+        configurados se guardan para reset en v3. El ancho debe cumplir
+        el tope de la versión del muro. Devuelve None.
         """
         if pits is not None:
             if validar_pits:
                 HiperparametrosPits(**pits)
             for nombre, valor in pits.items():
+                if nombre == "compuesto_inicial":
+                    valor = validar_compuesto(valor)
+                    self.cambiar_compuesto(valor)
+                elif nombre == "plan_compuestos":
+                    valor = validar_plan_compuestos(valor)
                 setattr(self, nombre, valor)
-        if n_oculta is not None:
-            validar_tope(n_oculta)
+                if nombre in self._estrategia_pits_inicial:
+                    self._estrategia_pits_inicial[nombre] = valor
+        if n_oculta is not None or n_salidas is not None:
+            if n_oculta is None:
+                n_oculta = self.capas[1]
+            if n_salidas is not None:
+                if n_salidas not in (2, 3):
+                    raise ValueError("n_salidas debe ser 2 o 3.")
+                self.n_salidas = n_salidas
+            (validar_muro_v3 if self.muro == "v3" else validar_tope)(n_oculta)
             if n_oculta not in ANCHOS_OCULTOS:
                 raise ValueError(f"n_oculta debe pertenecer a {ANCHOS_OCULTOS}.")
-            self.capas = [self.n_entradas, n_oculta, 2]
+            self.capas = [self.n_entradas, n_oculta, self.n_salidas]
             self.red = Red(self.capas, activaciones=["tanh", "lineal"])
 
     def reset(self, seed: int | None = None) -> None:
@@ -647,11 +755,17 @@ class Coches(Ambiente):
         El parámetro ``seed`` no aleatoriza la salida (la posición y rumbo
         iniciales son siempre deterministas en ``s = 0``); se conserva por
         compatibilidad con la interfaz ``Ambiente`` y, si se proporciona,
-        inicializa ``self._rng`` para uso futuro.
+        inicializa ``self._rng`` para uso futuro. En v3 se recuperan los
+        servicios configurados y se restablece el compuesto medio.
+        Devuelve None.
 
         Args:
             seed: Semilla opcional para crear ``self._rng``.
         """
+        if self.muro == "v3":
+            for nombre, valor in self._estrategia_pits_inicial.items():
+                setattr(self, nombre, valor)
+            self._muro_compuesto = "medio"
         if seed is not None:
             self._rng = np.random.default_rng(seed)
             self._semilla_episodio = int(seed)
@@ -680,12 +794,15 @@ class Coches(Ambiente):
         self.n_choques: int = 0
         self.estancado: bool = False
         self.combustible: float = float(self.F_max)
+        self.cambiar_compuesto(self.compuesto_inicial)
         self.desgaste: float = 1.0
+        self._compuesto_parada: str | None = None
         self.en_pits: bool = False
         self.en_parada: bool = False
-        self._parada_fase: str | None = None  # "reparacion" | "repostaje" | "llantas" | None
-        self._parada_t_llantas: float = 0.0
-        self._parada_t_reparacion: float = 0.0
+        self._parada_fase: str | None = None  # "servicio" | None
+        self._parada_pasos_reparacion = 0
+        self._parada_pasos_repostaje = 0
+        self._parada_pasos_llantas = 0
         self._parada_F_objetivo: float = float(self.F_max)
         self.paradas_pits: int = 0
         self.tiempo_paradas: float = 0.0
@@ -736,6 +853,22 @@ class Coches(Ambiente):
         return (int(self._semilla_episodio) * 1000003 + int(self.semilla_ruido)) % (
             2**63
         )
+
+    def cambiar_compuesto(self, nombre: str) -> None:
+        """Aplica el agarre y desgaste relativo del nombre aprobado. Devuelve None.
+
+        El estado de desgaste W se restaura al completar el cambio en boxes.
+        """
+        valores = COMPUESTOS[validar_compuesto(nombre)]
+        self.compuesto = nombre
+        self.mu_compuesto = valores["mu"]
+        self.k_comp = valores["desgaste"]
+
+    def _compuesto_siguiente(self) -> str:
+        """Devuelve el compuesto de la próxima parada, con índice desde cero."""
+        if self.cambio_ruedas and self.plan_compuestos:
+            return self.plan_compuestos[min(self.paradas_pits, len(self.plan_compuestos) - 1)]
+        return self.compuesto
 
     def mu_efectivo(self) -> float:
         """Agarre efectivo actual: ``mu_compuesto * (0.5 + 0.5 * W) * factor_clima``.
@@ -816,56 +949,75 @@ class Coches(Ambiente):
             or self.pit_progreso(self._s_ultimo) > self.pit_box_progreso
         ):
             return False
+        # Si el muro ya decidió (p. ej. aplicar_decision_muro con el
+        # estado completo), se respeta su compuesto; si no, se decide aquí.
+        if self._compuesto_parada is None:
+            self._compuesto_parada = self.decidir_muro()["compuesto"]
         self.en_pits = True
         self._parada_realizada = False
         self._pits_recorrido = self.pit_progreso(self._s_ultimo)
         return True
 
-    def tiempo_parada_estimado(self, F_objetivo: float | None = None) -> float:
-        """Devuelve los segundos de servicio para F_objetivo en kg.
+    def _plan_parada(self, F_objetivo: float | None) -> tuple[float, tuple[int, int, int]]:
+        """Devuelve el objetivo en kg y los pasos de reparación, recarga y llantas.
 
-        Si se omite el objetivo se usa la estrategia y no se extrae combustible.
+        Si F_objetivo es None se usa la estrategia. Se conserva el exceso de
+        carga y se redondea cada duración positiva hacia arriba a pasos DT.
         """
-        objetivo = float(self.F_max * self.gas_objetivo_frac if F_objetivo is None else F_objetivo)
-        objetivo = min(max(objetivo, self.combustible), self.F_max)
-        return (
-            (self.k_rep * self.dano if self.reparar_en_parada else 0.0)
-            + max(0.0, objetivo - self.combustible) / self.pit_caudal
-            + (self.pit_tiempo_llantas if self.cambio_ruedas else 0.0)
+        objetivo = self.F_max * self.gas_objetivo_frac if F_objetivo is None else F_objetivo
+        objetivo = min(max(float(objetivo), self.combustible), self.F_max)
+        duraciones = (
+            self.k_rep * self.dano if self.reparar_en_parada else 0.0,
+            max(0.0, objetivo - self.combustible) / self.pit_caudal,
+            self.pit_tiempo_llantas if self.cambio_ruedas else 0.0,
         )
+        # Se tolera error de redondeo en los múltiplos exactos de DT.
+        reparacion, repostaje, llantas = (
+            max(1, math.ceil(t / self.DT - 1e-12)) if t > 0.0 else 0
+            for t in duraciones
+        )
+        return objetivo, (reparacion, repostaje, llantas)
+
+    def tiempo_parada_estimado(self, F_objetivo: float | None = None) -> float:
+        """Devuelve el máximo de las tres duraciones discretizadas, en segundos.
+
+        F_objetivo fija la carga en kg. Si se omite, se usa la estrategia.
+        """
+        _, pasos = self._plan_parada(F_objetivo)
+        return max(pasos) * self.DT
 
     def iniciar_parada(self, F_objetivo: float | None = None) -> float:
-        """Inicia el servicio y devuelve su duración estimada en segundos.
+        """Inicia el servicio en paralelo y devuelve el tiempo estimado en s.
 
-        F_objetivo permite indicar un objetivo en kg. Se omiten las fases
-        deshabilitadas y se conserva el combustible que excede el objetivo.
+        F_objetivo fija la carga en kg. Si se omite, se usa la estrategia.
+        Las tareas habilitadas de duración cero se aplican de inmediato.
         """
-        objetivo = float(self.F_max * self.gas_objetivo_frac if F_objetivo is None else F_objetivo)
-        objetivo = min(max(objetivo, self.combustible), self.F_max)
-        self._parada_F_objetivo = objetivo
-        self.en_parada = True
+        self._parada_F_objetivo, pasos = self._plan_parada(F_objetivo)
+        (self._parada_pasos_reparacion, self._parada_pasos_repostaje,
+         self._parada_pasos_llantas) = pasos
+        if self._compuesto_parada is None:
+            self._compuesto_parada = self._compuesto_siguiente()
         self.v = 0.0
-        self._parada_t_reparacion = self.k_rep * self.dano if self.reparar_en_parada else 0.0
-        self._parada_t_llantas = self.pit_tiempo_llantas if self.cambio_ruedas else 0.0
-        if self._parada_t_reparacion > 0.0:
-            self._parada_fase = "reparacion"
-        else:
-            self._continuar_parada()
-        return self.tiempo_parada_estimado(objetivo)
-
-    def _continuar_parada(self) -> None:
-        """Selecciona la fase posterior a la reparación o recarga. Devuelve None."""
-        if self.combustible < self._parada_F_objetivo - 1e-9:
-            self._parada_fase = "repostaje"
-        elif self.cambio_ruedas:
-            self._parada_fase = "llantas"
-        else:
+        if self.reparar_en_parada and not self._parada_pasos_reparacion:
+            self.dano = 0.0
+        if self.cambio_ruedas and not self._parada_pasos_llantas:
+            # Sin pasos de llantas el compuesto se aplica ya (como el
+            # resto de tareas de duración cero).
+            if self._compuesto_parada is not None:
+                self.cambiar_compuesto(self._compuesto_parada)
+            self.desgaste = 1.0
+        duracion_pasos = max(pasos)
+        self.en_parada = duracion_pasos > 0
+        self._parada_fase = "servicio" if self.en_parada else None
+        if not self.en_parada:
             self._terminar_parada()
+        return duracion_pasos * self.DT
 
     def _terminar_parada(self) -> None:
         """Cierra el servicio y registra una parada completada. Devuelve None."""
         self.en_parada = False
         self._parada_fase = None
+        self._compuesto_parada = None
         self.paradas_pits += 1
 
     def estado_pits(self) -> dict[str, Any]:
@@ -874,6 +1026,7 @@ class Coches(Ambiente):
             "en_pits": bool(self.en_pits),
             "en_parada": bool(self.en_parada),
             "parada_fase": self._parada_fase,
+            "compuesto": self.compuesto,
             "paradas_pits": int(self.paradas_pits),
             "tiempo_paradas": float(self.tiempo_paradas),
             "F_objetivo_parada": float(self._parada_F_objetivo),
@@ -883,43 +1036,50 @@ class Coches(Ambiente):
         }
 
     def _paso_parada(self) -> None:
-        """Avanza un paso DT de parada en el box (sin moverse ni gastar).
+        """Consume un paso DT de cada tarea pendiente y devuelve None.
 
-        Fase 1 reparación: ``k_rep * D`` segundos y al final D = 0.
-        Fase 2 repostaje: F sube a ``pit_caudal`` hasta el objetivo.
-        Fase 3 llantas: ``pit_tiempo_llantas`` segundos y al final W = 1.0.
+        Se carga combustible por caudal y se aplica el efecto final de cada
+        tarea al vencer su temporizador. El auto permanece inmóvil.
         """
         self.pasos += 1
         self.tiempo_paradas += self.DT
         self.v = 0.0
         self._pasos_sin_avance = 0
-        if self._parada_fase == "reparacion":
-            self._parada_t_reparacion -= self.DT
-            if self._parada_t_reparacion <= 0.0:
+        if self._parada_pasos_reparacion:
+            self._parada_pasos_reparacion -= 1
+            if not self._parada_pasos_reparacion:
                 self.dano = 0.0
-                self._continuar_parada()
-        elif self._parada_fase == "repostaje":
-            self.combustible = min(
-                self._parada_F_objetivo,
-                self.combustible + self.pit_caudal * self.DT,
-            )
-            if self.combustible >= self._parada_F_objetivo - 1e-9:
-                self._continuar_parada()
-        elif self._parada_fase == "llantas":
-            self._parada_t_llantas -= self.DT
-            if self._parada_t_llantas <= 0.0:
+        if self._parada_pasos_repostaje:
+            self._parada_pasos_repostaje -= 1
+            if self._parada_pasos_repostaje:
+                self.combustible = min(
+                    self._parada_F_objetivo, self.combustible + self.pit_caudal * self.DT,
+                )
+            else:
+                self.combustible = self._parada_F_objetivo
+        if self._parada_pasos_llantas:
+            self._parada_pasos_llantas -= 1
+            if not self._parada_pasos_llantas:
+                self.cambiar_compuesto(self._compuesto_parada)
                 self.desgaste = 1.0
-                self._terminar_parada()
+        if not (
+            self._parada_pasos_reparacion
+            or self._parada_pasos_repostaje
+            or self._parada_pasos_llantas
+        ):
+            self._terminar_parada()
 
     def _accion_pits(
-        self, steer: float, v_target: float
-    ) -> tuple[float, float]:
+        self, accion: Accion
+    ) -> Accion:
         """Acción en el carril: persecución pura + tope de velocidad + box.
 
-        Ignora la dirección de la red y sigue el carril; limita la
-        velocidad a ``pit_v_max`` (frena a fondo si va por encima) y
-        decelera al acercarse al box. Al llegar (~1 m del box) coloca el
-        auto en el box e inicia la parada. Devuelve ``(steer, v_target)``.
+        Sigue el carril y reduce el objetivo de velocidad conforme se
+        acerca al box. Con pedales, el signo del error de velocidad activa
+        solo el acelerador o solo el freno. Al llegar (~1 m del box) coloca el
+        auto en el box e inicia la parada. Recibe la acción de la red y
+        devuelve dirección y velocidad objetivo (m/s) para dos salidas,
+        o dirección y pedales adimensionales para tres salidas.
         """
         L = self.pista.longitud_total
         s_now = self._s_ultimo
@@ -943,12 +1103,24 @@ class Coches(Ambiente):
         steer_pit = max(-1.0, min(1.0, 2.0 * err))
         # Velocidad: tope de pits y deceleración al acercarse al box.
         d_box = self.pit_box_progreso - self._pits_recorrido
-        if self.v > self.pit_v_max:
-            v_pit = 0.0
+        if len(accion) == 3:
+            v_pit = self.pit_v_max
+            if d_box > 0.0 and not self._parada_realizada:
+                v_pit = min(v_pit, d_box * 0.8)
+            # Control proporcional con los tiempos de respuesta de pista.
+            error = (v_pit - self.v) / self.v_max if self.v_max > 0.0 else 0.0
+            accion_pit = (
+                steer_pit,
+                min(1.0, max(0.0, error)),
+                min(1.0, max(0.0, -error)),
+            )
+        elif self.v > self.pit_v_max:
+            accion_pit = (steer_pit, 0.0)
         else:
-            v_pit = min(float(v_target), self.pit_v_max)
+            v_pit = min(float(accion[1]), self.pit_v_max)
             if d_box > 0.0:
                 v_pit = min(v_pit, max(0.0, d_box * 0.8))
+            accion_pit = (steer_pit, v_pit)
         # Llegada al box: detener en el box e iniciar la parada.
         if d_box <= 1.0 and not self._parada_realizada:
             bx, by, bang = self.punto_en_pits(self.pit_box_s)
@@ -961,8 +1133,8 @@ class Coches(Ambiente):
             # (justo antes de la meta): así la sección 5 de paso() cuenta
             # la vuelta cruzada una sola vez al reanudar la marcha.
             self.iniciar_parada()
-            return steer_pit, 0.0
-        return steer_pit, v_pit
+            return (steer_pit,) + (0.0,) * (len(accion) - 1)
+        return accion_pit
 
     # ---- Daño por choques ----
     def registrar_dano(self, delta_v: float) -> float:
@@ -1012,8 +1184,7 @@ class Coches(Ambiente):
         auto: quedan en ``None`` salvo que se pasen explícitas (las pone
         ``Carrera``). El viento es el actual en el auto (magnitud del
         vector; dirección meteorológica del clima si la hay, si no el
-        ángulo del vector). El compuesto es ``"medio"``: el único
-        implementado en esta versión.
+        ángulo del vector). Se devuelve el compuesto montado.
         """
         w = self._viento_en_coche()
         viento_ms = float(np.hypot(w[0], w[1]))
@@ -1038,23 +1209,33 @@ class Coches(Ambiente):
             "nieve_mm_h": float(self.nieve_mm_h),
             "dano": float(self.dano),
             "desgaste": float(self.desgaste),
-            "compuesto": "medio",
+            "compuesto": self.compuesto,
             "distancia_pits_m": float(self.distancia_a_entrada_pits()),
         }
 
     def decidir_muro(self, estado: dict | None = None) -> dict[str, Any]:
-        """Decisión del muro por REGLAS (v3): las 5 salidas del muro v1.
+        """Devuelve las cinco salidas del muro activo.
 
-        Las reglas leen el estado vivo del ambiente (``decidir_pits``);
-        ``estado`` se acepta por simetría de interfaz: el árbol o la red
-        de v3 decidirán solo a partir de él. OJO: la cláusula «ya dentro
-        del carril antes del box» NO se puede decidir solo con las 13
-        entradas — ``distancia_pits_m`` (distancia hacia adelante hasta
-        la entrada) es enorme tanto dentro del carril como lejos de él —
-        así que esa parte seguirá leyendo el estado vivo hasta que la
-        interfaz lo resuelva. Al parar, devuelve el combustible objetivo y los servicios habilitados
-        por la estrategia. El compuesto disponible es medio.
+        En v3 se evalúa estado, o se obtiene del coche si es None. Los
+        árboles usan los umbrales y la capacidad de este coche. El paso
+        comprueba la zona con la posición viva. En v1 las reglas de pits
+        leen el estado vivo y devuelven los servicios configurados.
+        El compuesto se elige por número de parada. OJO: la cláusula
+        «ya dentro del carril antes del box» NO se puede decidir solo
+        con las 13 entradas — ``distancia_pits_m`` es enorme tanto
+        dentro del carril como lejos de él — así que esa parte seguirá
+        leyendo el estado vivo hasta que la interfaz lo resuelva.
         """
+        if self.muro == "v3":
+            if estado is None:
+                estado = self.estado_muro()
+            pits = HiperparametrosPits(
+                pit_umbral_desgaste=self.pit_umbral_desgaste,
+                pit_consumo_vuelta=self.pit_consumo_vuelta,
+                pit_margen_combustible=self.pit_margen_combustible,
+                d_umbral_parada=self.d_umbral_parada,
+            )
+            return decidir_muro_v3(estado, construir_arboles(pits, F_max=self.F_max))
         if estado is None:
             estado = self.estado_muro()
         if not self.decidir_pits():
@@ -1063,14 +1244,14 @@ class Coches(Ambiente):
                 "gas_objetivo_kg": float(self.combustible),
                 "tiempo_reparacion_s": 0.0,
                 "cambio_ruedas": False,
-                "compuesto": "medio",
+                "compuesto": self.compuesto,
             }
         return {
             "llamar_pits": True,
             "gas_objetivo_kg": float(self.F_max * self.gas_objetivo_frac),
             "tiempo_reparacion_s": float(self.k_rep * self.dano if self.reparar_en_parada else 0.0),
             "cambio_ruedas": self.cambio_ruedas,
-            "compuesto": "medio",
+            "compuesto": self._compuesto_siguiente(),
         }
 
     def _trafico(self) -> tuple[float, float, float]:
@@ -1184,8 +1365,8 @@ class Coches(Ambiente):
         """Devuelve el genoma de entrada adaptado a la arquitectura de la red.
 
         Si el genoma ya tiene la longitud de la red actual se devuelve
-        tal cual. Al adaptar un genoma a una versión superior, las filas
-        nuevas se rellenan con ceros.
+        tal cual. Las entradas nuevas reciben pesos cero y el pedal de
+        freno se inicializa casi suelto. El genoma de entrada queda intacto.
 
         Raises:
             ValueError: Si la longitud no es compatible con la red actual.
@@ -1193,18 +1374,20 @@ class Coches(Ambiente):
         g = np.asarray(genoma, dtype=np.float64)
         if g.ndim == 1 and g.shape[0] == self.red.n_parametros:
             return g
-        if self.trafico_en_obs and self.capas[1] == 6 and g.ndim == 1 and g.size in (
-            N_PARAMETROS_V1, N_PARAMETROS_V2, N_PARAMETROS_V3
-        ):
-            return expandir_genoma_a_v4(g)
-        if self.capas[1] == 6 and g.ndim == 1 and g.shape[0] == N_PARAMETROS_V1:
-            if self.red.n_parametros == N_PARAMETROS_V2:
-                return expandir_genoma_legacy(g)
-            if self.red.n_parametros == N_PARAMETROS_V3:
-                return expandir_genoma_a_v3(g)
-        if self.capas[1] == 6 and g.ndim == 1 and g.shape[0] == N_PARAMETROS_V2:
-            if self.red.n_parametros == N_PARAMETROS_V3:
-                return expandir_genoma_a_v3(g)
+        if self.capas[1] == 6 and g.ndim == 1:
+            if self.n_entradas == 13 and g.size in (
+                N_PARAMETROS_V1, N_PARAMETROS_V2, N_PARAMETROS_V3
+            ):
+                g = expandir_genoma_a_v4(g)
+            elif self.n_entradas == 11 and g.size in (N_PARAMETROS_V1, N_PARAMETROS_V2):
+                g = expandir_genoma_a_v3(g)
+            elif self.n_entradas == 10 and g.size == N_PARAMETROS_V1:
+                g = expandir_genoma_legacy(g)
+        if g.shape == (self.red.n_parametros,):
+            return g
+        n_oculta = self.capas[1]
+        if self.n_salidas == 3 and g.shape == (self.red.n_parametros - n_oculta - 1,):
+            return expandir_genoma_a_v5(g, self.n_entradas, n_oculta)
         raise ValueError(
             "Genoma de longitud %s incompatible con la red "
             "(%d parámetros)." % (g.shape, self.red.n_parametros)
@@ -1217,7 +1400,11 @@ class Coches(Ambiente):
         registrar_trayectoria: bool = False,
         seed: int | None = None,
     ) -> dict:
-        """Ejecuta un episodio adaptando antes el genoma (v1 y v2 -> v3 si toca)."""
+        """Adapta el genoma y devuelve aptitud, telemetría, pasos y trayectoria.
+
+        max_pasos fija el límite del episodio. registrar_trayectoria activa
+        el registro de posiciones. seed se usa para el reinicio del coche.
+        """
         return super().ejecutar_episodio(
             self.adaptar_genoma(genoma),
             max_pasos=max_pasos,
@@ -1225,40 +1412,38 @@ class Coches(Ambiente):
             seed=seed,
         )
 
-    def accion_desde_salida(self, salida: np.ndarray) -> tuple[float, float]:
-        """Convierte la salida lineal de la red en ``(steer, v_target)``.
+    def accion_desde_salida(self, salida: np.ndarray) -> Accion:
+        """Convierte la salida lineal de la red en dirección y mandos.
 
-        Aplica ``tanh`` a la primera salida para dirección en ``[-1, 1]`` y
-        ``sigmoid`` estable a la segunda salida para interpolar la velocidad
-        objetivo entre ``v_rev`` y ``v_max`` (v2, con reversa hasta -3 m/s)
-        o entre ``v_min`` y ``v_max`` (v1 legacy).
-
-        Args:
-            salida: Arreglo 1D de longitud 2 devuelto por ``self.red.forward``.
-
-        Returns:
-            Tupla ``(steer, v_target)`` con dirección y velocidad objetivo en m/s.
+        salida es el vector de dos o tres elementos devuelto por la red.
+        Devuelve dirección en [−1, 1] y velocidad objetivo en m/s con dos
+        salidas, o dirección, acelerador y freno en [0, 1] para cada pedal.
         """
         z0 = float(salida[0])
         z1 = float(salida[1])
         steer = math.tanh(z0)
+        if len(salida) == 3:
+            return steer, sigmoid_estable(z1), sigmoid_estable(float(salida[2]))
         if self.reversa:
             v_target = self.v_rev + sigmoid_estable(z1) * (self.v_max - self.v_rev)
         else:
             v_target = self.v_min + sigmoid_estable(z1) * (self.v_max - self.v_min)
         return steer, v_target
 
-    def paso(self, accion: tuple[float, float]) -> None:
-        """Avanza un paso de simulación ``DT`` aplicando dirección y velocidad objetivo.
+    def paso(self, accion: Accion) -> None:
+        """Avanza un paso de simulación de DT segundos y devuelve None.
 
-        Actualiza velocidad con inercia de primer orden, limita la tasa de giro
+        Integra fuerzas con pedales o usa inercia de primer orden en modo
+        legacy. Limita la tasa de giro
         por adherencia lateral y baja velocidad, integra posición, contabiliza
         progreso monótono y vueltas, y evalúa estancamiento, colisión y frenada.
         Consume el tráfico de la última observación, o lo mide antes de mover
         el coche, para congelar el contador si sigue a un rival cercano en marcha.
+        El muro v3 comprueba la zona con la posición viva del auto y
+        aplica los servicios solo después de entrar en el carril.
 
         Args:
-            accion: Tupla ``(steer, v_target)`` producida por ``accion_desde_salida``.
+            accion: Dirección y pedales, o dirección y objetivo en m/s en modo legacy.
         """
         trafico = self._trafico_observado
         self._trafico_observado = None
@@ -1270,15 +1455,24 @@ class Coches(Ambiente):
         if self.en_parada:
             self._paso_parada()
             return
-        if not self.en_pits and self.decidir_pits():
-            self.entrar_pits()
+        if not self.en_pits and self.pits_activo:
+            if self.muro == "v3":
+                en_zona = self.cerca_entrada_pits() or (
+                    self.en_ventana_pits()
+                    and self.pit_progreso(self._s_ultimo) <= self.pit_box_progreso
+                )
+                if en_zona:
+                    decision = self.decidir_muro()
+                    if decision["llamar_pits"] and self.entrar_pits():
+                        aplicar_decision_muro(self, decision)
+            elif self.decidir_pits():
+                self.entrar_pits()
 
-        steer, v_target = float(accion[0]), float(accion[1])
         v_antes = self.v
 
         # En el carril la red no manda: persecución pura + tope de velocidad.
         if self.en_pits:
-            steer, v_target = self._accion_pits(steer, v_target)
+            accion = self._accion_pits(accion)
             if self.en_parada:  # llegó al box dentro de _accion_pits
                 self._paso_parada()
                 return
@@ -1293,77 +1487,97 @@ class Coches(Ambiente):
         omega_max_ef = self.omega_max * (1.0 - self.d_degrada_giro * self.dano)
         v_max_ef = self.v_max_efectivo()
 
-        # Fracción de acelerador u calculada solo desde v_target (independiente de v_antes):
-        # - Con reversa=True:
-        #     * v_target > 0  -> clip(v_target / v_max, 0, 1)
-        #     * v_target < 0  -> clip(-v_target / |v_rev|, 0, 1) (acelerador en reversa)
-        #     * v_target == 0 -> 0.0 (ralentí)
-        # - Con reversa=False (modo legacy sin reversa):
-        #     * clip((v_target - v_min) / (v_max - v_min), 0, 1)
-        # - Si sin_combustible, u se fuerza a 0.0 más abajo.
-        if self.reversa:
-            if v_target > 0.0:
-                u = (
-                    min(1.0, max(0.0, v_target / self.v_max))
-                    if self.v_max > 0.0
-                    else 0.0
-                )
-            elif v_target < 0.0:
-                abs_rev = abs(self.v_rev)
-                u = (
-                    min(1.0, max(0.0, -v_target / abs_rev))
-                    if abs_rev > 0.0
-                    else 0.0
-                )
-            else:
-                u = 0.0
-        else:
-            rango = self.v_max - self.v_min
-            u = (
-                min(1.0, max(0.0, (v_target - self.v_min) / rango))
-                if rango > 0.0
-                else 0.0
-            )
-
-        # Sin combustible: marcha por inercia (u=0, v_target = v_antes) y aplica rodadura extra.
+        steer = float(accion[0])
+        pedales = len(accion) == 3
         sin_combustible = self.combustible <= 0.0
-        if sin_combustible:
-            u = 0.0
-            v_target = v_antes
+        if pedales:
+            u = 0.0 if sin_combustible else min(1.0, max(0.0, accion[1]))
+            b = min(1.0, max(0.0, accion[2]))
+            # La ley anterior daba a = (v_obj - v)/tau. Para motor se
+            # toma v=0 y v_obj=v_max. Para freno se toma v=v_max y v_obj=0.
+            # F_max = m_base * v_max/tau en N. Se divide por la masa
+            # instantánea para conservar la respuesta más lenta con carga.
+            self.v = integrar_pedales(
+                v_antes, u, b, self.DT,
+                self.v_max / (self.tau_acel * factor_masa),
+                self.v_max / (self.tau_freno * factor_masa),
+                mu_freno_ef * self.G,
+                self.reversa and not self.en_pits and not sin_combustible,
+            )
+            frenando = False  # El freno ya se limitó por adherencia.
+        else:
+            v_target = float(accion[1])
+            # Fracción de acelerador u calculada solo desde v_target (independiente de v_antes):
+            # - Con reversa=True:
+            #     * v_target > 0  -> clip(v_target / v_max, 0, 1)
+            #     * v_target < 0  -> clip(-v_target / |v_rev|, 0, 1) (acelerador en reversa)
+            #     * v_target == 0 -> 0.0 (ralentí)
+            # - Con reversa=False (modo legacy sin reversa):
+            #     * clip((v_target - v_min) / (v_max - v_min), 0, 1)
+            # - Si sin_combustible, u se fuerza a 0.0 más abajo.
+            if self.reversa:
+                if v_target > 0.0:
+                    u = (
+                        min(1.0, max(0.0, v_target / self.v_max))
+                        if self.v_max > 0.0
+                        else 0.0
+                    )
+                elif v_target < 0.0:
+                    abs_rev = abs(self.v_rev)
+                    u = (
+                        min(1.0, max(0.0, -v_target / abs_rev))
+                        if abs_rev > 0.0
+                        else 0.0
+                    )
+                else:
+                    u = 0.0
+            else:
+                rango = self.v_max - self.v_min
+                u = (
+                    min(1.0, max(0.0, (v_target - self.v_min) / rango))
+                    if rango > 0.0
+                    else 0.0
+                )
 
-        # 1. Inercia longitudinal de primer orden escalada por masa (a = F/m).
-        # Frenar es reducir |v| (o invertir el sentido): con v_antes < 0,
-        # acelerar hacia atras (v_target < v_antes) NO es frenar, y frenar
-        # desde reversa (v_target > v_antes, hacia 0) SI lo es. La
-        # definicion ingenua `v_target < v_antes` invertia ambas: en
-        # reversa se usaba tau_freno para acelerar y se omitia el tope
-        # mu_ef*g*DT al frenar hacia 0.
-        frenando = (v_antes > 0.0 and v_target < v_antes) or (
-            v_antes < 0.0 and v_target > v_antes
-        )
-        tau_base = self.tau_freno if frenando else self.tau_acel
-        tau_ef = tau_base * factor_masa
-        self.v = v_antes + (v_target - v_antes) * (1.0 - math.exp(-self.DT / tau_ef))
+            # Sin combustible: marcha por inercia (u=0, v_target = v_antes) y aplica rodadura extra.
+            if sin_combustible:
+                u = 0.0
+                v_target = v_antes
 
-        # 1b. Viento: arrastre aerodinámico sobre la velocidad relativa al
-        # aire v_rel = v - W (vector). La fuerza es F = -c2 * |v_rel| * v_rel
-        # (mismo término que la ecuación de combustible
-        # dF/dt = -(c0*(m/m_ref) + c1*u*(m/m_ref) + c2*|v_rel|^2)). Aquí entra
-        # como aceleración longitudinal a = -k_arrastre * |v_rel| * (v_rel . u)
-        # sobre el rumbo u, y la componente lateral de W empuja el auto en 3.
+            # 1. Inercia longitudinal de primer orden escalada por masa (a = F/m).
+            # Frenar es reducir |v| (o invertir el sentido): con v_antes < 0,
+            # acelerar hacia atras (v_target < v_antes) NO es frenar, y frenar
+            # desde reversa (v_target > v_antes, hacia 0) SI lo es. La
+            # definicion ingenua `v_target < v_antes` invertia ambas: en
+            # reversa se usaba tau_freno para acelerar y se omitia el tope
+            # mu_ef*g*DT al frenar hacia 0.
+            frenando = (v_antes > 0.0 and v_target < v_antes) or (
+                v_antes < 0.0 and v_target > v_antes
+            )
+            tau_base = self.tau_freno if frenando else self.tau_acel
+            tau_ef = tau_base * factor_masa
+            self.v = v_antes + (v_target - v_antes) * (1.0 - math.exp(-self.DT / tau_ef))
+
+        # 1b. Aceleración longitudinal del aire: −k_arrastre |v_rel| v_rel_long.
+        # La componente lateral del viento entra en el desplazamiento.
         viento = self._viento_en_coche()
         ux, uy = math.cos(self.rumbo), math.sin(self.rumbo)
         nx, ny = -uy, ux
-        v_rel_x = self.v * ux - float(viento[0])
-        v_rel_y = self.v * uy - float(viento[1])
+        # El arrastre incluye la fuerza aerodinámica sobre el aire relativo
+        # y, abajo, rodadura adicional con depósito vacío. Con combustible
+        # no se modela rodadura ni freno motor. Para Euler se evalúa el
+        # arrastre aerodinámico a la velocidad inicial del paso con pedales.
+        v_arrastre = v_antes if pedales else self.v
+        v_rel_x = v_arrastre * ux - float(viento[0])
+        v_rel_y = v_arrastre * uy - float(viento[1])
         mod_v_rel = math.hypot(v_rel_x, v_rel_y)
         v_rel_long = v_rel_x * ux + v_rel_y * uy
+        # Con pedales, el arrastre no engrana la marcha atrás al cruzar cero.
+        permite_reversa = self.reversa and (not pedales or v_antes < 0.0 or self.v < 0.0)
+        piso_v = self.v_rev if permite_reversa else 0.0
         self.v += -self.k_arrastre * mod_v_rel * v_rel_long * self.DT
-        # Recorte siempre (no solo con viento): el piso es v_rev con
-        # reversa y 0.0 sin ella, para que un viento en contra no empuje
-        # el auto a velocidad negativa en modo sin reversa.
-        piso_v = self.v_rev if self.reversa else 0.0
-        self.v = float(np.clip(self.v, piso_v, v_max_ef))
+        if not pedales:
+            self.v = float(np.clip(self.v, piso_v, v_max_ef))
         w_lat = float(viento[0]) * nx + float(viento[1]) * ny
 
         # 1c. Resistencia extra a la rodadura solo sin combustible.
@@ -1376,7 +1590,10 @@ class Coches(Ambiente):
             else:
                 self.v += dv_rod
 
-        # Tope de frenada sobre la velocidad final (tras arrastre y rodadura).
+        if pedales:
+            self.v = float(np.clip(self.v, piso_v, v_max_ef))
+
+        # Tope legacy sobre la velocidad final (tras arrastre y rodadura).
         # El tope limita |dv| hacia cero en ambos sentidos: hacia adelante
         # (v_antes > 0) y desde reversa (v_antes < 0, v crece hacia 0).
         if frenando:
@@ -1401,9 +1618,14 @@ class Coches(Ambiente):
         self.rumbo += theta_dot * self.DT
 
         # 2b. Consumo de combustible y desgaste de llantas del paso real.
+        if pedales:
+            mod_v_rel = math.hypot(
+                self.v * ux - float(viento[0]), self.v * uy - float(viento[1])
+            )
+        factor_consumo = 1.0 if pedales else factor_masa
         df_dt = (
-            self.c0 * factor_masa
-            + self.c1 * u * factor_masa
+            self.c0 * factor_consumo
+            + self.c1 * u * factor_consumo
             + self.c2 * (mod_v_rel * mod_v_rel)
         )
         self.combustible = max(0.0, self.combustible - df_dt * self.DT)
@@ -1630,7 +1852,7 @@ class Coches(Ambiente):
             ``estancado``, ``n_choques``, ``viento_ms``, ``combustible``,
             ``masa``, ``desgaste``, ``mu_efectivo``, ``factor_mu_clima``,
             ``precipitacion_mm_h``, ``nieve_mm_h``, ``dano``, ``retirado``,
-            ``en_pits``, ``en_parada``, ``paradas_pits`` y ``tiempo_paradas``.
+            ``en_pits``, ``en_parada``, ``compuesto``, ``paradas_pits`` y ``tiempo_paradas``.
         """
         t_acel = self._t_95 if self.v_max_alcanzada >= 1.0 else None
         return {
@@ -1650,6 +1872,7 @@ class Coches(Ambiente):
             "retirado": bool(self.retirado),
             "en_pits": bool(self.en_pits),
             "en_parada": bool(self.en_parada),
+            "compuesto": self.compuesto,
             "paradas_pits": int(self.paradas_pits),
             "tiempo_paradas": float(self.tiempo_paradas),
             "viento_ms": float(

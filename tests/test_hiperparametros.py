@@ -13,6 +13,7 @@ from neuro_engine.hiperparametros import (
     HiperparametrosEngine,
     HiperparametrosPits,
     HiperparametrosSesion,
+    REGLAMENTO,
     parametros_engine,
     presupuesto_pits,
     validar_tope,
@@ -47,7 +48,7 @@ def test_relaciones_y_serializacion():
     )
     assert Hiperparametros.desde_dict(config.a_dict()) == config
     coche = Coches(**config.a_kwargs_coches())
-    assert coche.capas == [13, 4, 2]
+    assert coche.capas == [13, 4, 3]
     assert not coche.cambio_ruedas
     assert config.a_config_evolucion().tam_poblacion == config.engine.tam_poblacion
 
@@ -65,7 +66,7 @@ def test_tope_combinado():
 
 
 def test_determinismo_dos_generaciones():
-    """Compara los bytes de aptitud y genoma tras dos generaciones en heats."""
+    """Verifica tamaños y determinismo del heat histórico. Devuelve None."""
     config = Hiperparametros(engine=HiperparametrosEngine(tam_poblacion=8, n_oculta=5))
     corridas = [
         entrenar(Coches(), config.a_config_evolucion(), generaciones=2, semilla=42,
@@ -73,6 +74,7 @@ def test_determinismo_dos_generaciones():
                  verbose=False)
         for _ in range(2)
     ]
+    assert all(len(res["mejor_genoma"]) == 82 for res in corridas)
     for clave in ("mejor_aptitud", "mejor_genoma"):
         assert np.asarray(corridas[0][clave]).tobytes() == np.asarray(corridas[1][clave]).tobytes()
     assert corridas[0]["historial"] == corridas[1]["historial"]
@@ -121,10 +123,10 @@ def test_parada_solo_para_repostar(monkeypatch):
     assert orden["gas_objetivo_kg"] == 60.0
     assert orden["cambio_ruedas"] is False
     assert orden["tiempo_reparacion_s"] == 0.0
-    assert coche.iniciar_parada() == 1.0
-    for _ in range(61):
-        if coche.en_parada:
-            coche._paso_parada()
+    assert coche.iniciar_parada() == 0.3
+    for _ in range(18):
+        assert coche.en_parada
+        coche._paso_parada()
     assert not coche.en_parada
     assert coche.paradas_pits == 1
     assert coche.combustible == pytest.approx(60.0)
@@ -132,3 +134,48 @@ def test_parada_solo_para_repostar(monkeypatch):
     assert coche.dano == 0.25
     assert coche.iniciar_parada() == 0.0
     assert not coche.en_parada
+
+
+def test_parametros_servicio_pits():
+    """Comprueba el catálogo y la transmisión de los tres ajustes al auto."""
+    ajustes = {"pit_caudal": 35.0, "pit_tiempo_llantas": 3.0, "k_rep": 0.0}
+    # 34 tras sacar los 3 de servicio, menos k_comp y mu_compuesto, que
+    # la tabla COMPUESTOS sustituye como fuente única del compuesto.
+    assert len(REGLAMENTO) == 32
+    assert REGLAMENTO.keys().isdisjoint(ajustes)
+    pits = HiperparametrosPits(**ajustes)
+    coche = Coches(**Hiperparametros(pits=pits).a_kwargs_coches())
+    for nombre, valor in ajustes.items():
+        assert getattr(coche, nombre) == valor
+    coche.dano = 0.5
+    assert coche.iniciar_parada() == 3.0
+    assert coche.dano == 0.0
+
+
+@pytest.mark.parametrize("valor", (True, 60.0, "60"))
+def test_max_pasos_rechaza_otros_tipos(valor):
+    """Comprueba que max_pasos rechaza valor si el tipo no es int ni None."""
+    with pytest.raises(ValueError, match="max_pasos"):
+        HiperparametrosSesion(max_pasos=valor)
+
+
+@pytest.mark.parametrize("muro", ("v1", "v3"))
+@pytest.mark.parametrize("campo,valor", (
+    ("gas_objetivo_frac", 0.4),
+    ("cambio_ruedas", 1),
+    ("reparar_en_parada", 0),
+    ("pit_caudal", "40"),
+    ("pit_tiempo_llantas", 0),
+    ("k_rep", -1),
+    ("compuesto_inicial", "lluvia"),
+    ("plan_compuestos", ("medio", "lluvia")),
+    ("pit_umbral_desgaste", -0.1),
+    ("pit_consumo_vuelta", -5),
+    ("pit_margen_combustible", -1),
+    ("d_umbral_parada", 1.5),
+    ("pit_ventana_decision", -10),
+))
+def test_coches_valida_ajustes_directos_de_pits(muro, campo, valor):
+    """Comprueba que el constructor rechaza el valor de campo para ambos muros."""
+    with pytest.raises(ValueError):
+        Coches(muro=muro, n_oculta=4, **{campo: valor})

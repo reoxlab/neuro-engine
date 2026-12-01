@@ -1,15 +1,15 @@
 """Pruebas unitarias para la física del clima (neuro_engine.clima).
 
-Invariantes: factor 1.0 en seco; monotonía decreciente; pisos (0.5 lluvia,
-0.25 nieve); bandas de referencia ancladas en el centro del rango típico
-(lluvia 3 mm/h → 0.6–0.7, nieve 2 mm/h → 0.3–0.4; ver la nota de
-calibración en neuro_engine.clima sobre por qué la banda no puede ser
-estricta en todo el intervalo con un decaimiento exponencial con piso);
-combinación por mínimo, no por producto; ruido determinista sin estado y
-acotado; visibilidad con piso de 2× semiancho; conversión de la dirección
-meteorológica del viento; integración en Coches (mu_efectivo, telemetría,
-observación v4 de 13 entradas, reproducibilidad) y cableado en Carrera y
-en el CLI de entrenar.
+Invariantes: factor 1.0 en seco; monotonía decreciente; pisos M1 opción B
+(0.58243729702558 lluvia, 0.29783727202505 nieve); banda ESTRICTA en todo
+el intervalo típico (lluvia f ∈ [0.6, 0.7] en p ∈ [2, 5] mm/h, nieve
+f ∈ [0.3, 0.4] en s ∈ [1, 3] mm/h; las constantes resuelven el sistema
+2×2 de los bordes de banda, ver la nota de calibración en
+neuro_engine.clima); combinación por mínimo, no por producto; ruido
+determinista sin estado y acotado; visibilidad con piso de 2× semiancho;
+conversión de la dirección meteorológica del viento; integración en Coches
+(mu_efectivo, telemetría, observación v4 de 13 entradas, reproducibilidad)
+y cableado en Carrera y en el CLI de entrenar.
 """
 
 import math
@@ -88,42 +88,50 @@ class TestFactorMu(unittest.TestCase):
                     float(factor_mu_clima(magnitud, 0.0)),
                 )
 
-    def test_banda_lluvia_centro_del_rango_tipico(self):
-        # Ancla de calibración: 3 mm/h → centro de 0.6–0.7; la banda se
-        # cumple en 2–4 mm/h y a 5 mm/h el factor (0.57) ya roza el piso.
-        self.assertGreaterEqual(float(factor_mu_lluvia(3.0)), 0.6)
-        self.assertLessEqual(float(factor_mu_lluvia(3.0)), 0.7)
-        self.assertGreaterEqual(float(factor_mu_lluvia(2.0)), 0.6)
-        self.assertLessEqual(float(factor_mu_lluvia(2.0)), 0.75)
-        self.assertGreaterEqual(float(factor_mu_lluvia(4.0)), 0.6)
-        self.assertLessEqual(float(factor_mu_lluvia(4.0)), 0.7)
-        self.assertGreaterEqual(float(factor_mu_lluvia(5.0)), 0.5)
-        self.assertLessEqual(float(factor_mu_lluvia(5.0)), 0.65)
+    def test_banda_lluvia_estricta(self):
+        # M1 opción B (2026-12-01): bordes de banda exactos (f(2) = 0.7,
+        # f(5) = 0.6) y malla densa dentro de [0.6, 0.7] en todo
+        # p ∈ [2, 5] mm/h; al ser f monótona decreciente, los extremos
+        # de la banda son los bordes del intervalo.
+        self.assertAlmostEqual(float(factor_mu_lluvia(2.0)), 0.7, delta=1e-9)
+        self.assertAlmostEqual(float(factor_mu_lluvia(5.0)), 0.6, delta=1e-9)
+        for i in range(101):
+            p = 2.0 + 3.0 * i / 100.0
+            with self.subTest(p=p):
+                self.assertGreaterEqual(float(factor_mu_lluvia(p)), 0.6 - 1e-9)
+                self.assertLessEqual(float(factor_mu_lluvia(p)), 0.7 + 1e-9)
 
-    def test_banda_nieve_centro_del_rango_tipico(self):
-        # Ancla de calibración: 2 mm/h → centro de 0.3–0.4; la banda se
-        # cumple en 1.5–2.5 mm/h.
-        self.assertGreaterEqual(float(factor_mu_nieve(2.0)), 0.3)
-        self.assertLessEqual(float(factor_mu_nieve(2.0)), 0.4)
-        self.assertGreaterEqual(float(factor_mu_nieve(1.5)), 0.3)
-        self.assertLessEqual(float(factor_mu_nieve(1.5)), 0.45)
-        self.assertGreaterEqual(float(factor_mu_nieve(2.5)), 0.28)
-        self.assertLessEqual(float(factor_mu_nieve(2.5)), 0.4)
+    def test_banda_nieve_estricta(self):
+        # M1 opción B (2026-12-01): bordes de banda exactos (f(1) = 0.4,
+        # f(3) = 0.3) y malla densa dentro de [0.3, 0.4] en todo
+        # s ∈ [1, 3] mm/h; al ser f monótona decreciente, los extremos
+        # de la banda son los bordes del intervalo.
+        self.assertAlmostEqual(float(factor_mu_nieve(1.0)), 0.4, delta=1e-9)
+        self.assertAlmostEqual(float(factor_mu_nieve(3.0)), 0.3, delta=1e-9)
+        for i in range(101):
+            s = 1.0 + 2.0 * i / 100.0
+            with self.subTest(s=s):
+                self.assertGreaterEqual(float(factor_mu_nieve(s)), 0.3 - 1e-9)
+                self.assertLessEqual(float(factor_mu_nieve(s)), 0.4 + 1e-9)
 
     def test_pisos(self):
         # El factor nunca baja del piso y tiende a él con precipitación
-        # extrema (tolerancia 0.01 a 100 mm/h).
-        self.assertGreaterEqual(float(factor_mu_lluvia(100.0)), 0.5)
-        self.assertAlmostEqual(float(factor_mu_lluvia(100.0)), 0.5, delta=0.01)
-        self.assertGreaterEqual(float(factor_mu_nieve(100.0)), 0.25)
-        self.assertAlmostEqual(float(factor_mu_nieve(100.0)), 0.25, delta=0.01)
-        self.assertGreaterEqual(float(factor_mu_clima(100.0, 100.0)), 0.25)
+        # extrema (tolerancia 0.01 a 100 mm/h). Pisos M1 opción B.
+        self.assertGreaterEqual(float(factor_mu_lluvia(100.0)), 0.58243729702558)
+        self.assertAlmostEqual(
+            float(factor_mu_lluvia(100.0)), 0.58243729702558, delta=0.01
+        )
+        self.assertGreaterEqual(float(factor_mu_nieve(100.0)), 0.29783727202505)
+        self.assertAlmostEqual(
+            float(factor_mu_nieve(100.0)), 0.29783727202505, delta=0.01
+        )
+        self.assertGreaterEqual(float(factor_mu_clima(100.0, 100.0)), 0.29783727202505)
         for p in (0.0, 1.0, 5.0, 20.0):
             self.assertLessEqual(float(factor_mu_lluvia(p)), 1.0)
             self.assertLessEqual(float(factor_mu_nieve(p)), 1.0)
 
     def test_combinacion_es_minimo_no_producto(self):
-        # Si nieva, la nieve manda: el combinado es el mínimo, no 0.65*0.35.
+        # Si nieva, la nieve manda: el combinado es el mínimo, no 0.645*0.313.
         self.assertAlmostEqual(
             float(factor_mu_clima(3.0, 2.0)),
             min(float(factor_mu_lluvia(3.0)), float(factor_mu_nieve(2.0))),

@@ -4,7 +4,8 @@ import math
 import unittest
 import numpy as np
 
-from neuro_engine.ambientes.coches import Coches
+from neuro_engine.ambientes.coches import Coches, N_PARAMETROS_V5
+from neuro_engine.carrera import Carrera
 from neuro_engine.entrenar import entrenar
 from neuro_engine.evolucion import ConfigEvolucion
 
@@ -13,9 +14,9 @@ class TestCochesBasico(unittest.TestCase):
     """Verifica dimensiones, observaciones iniciales y mapeo de acciones."""
 
     def test_dimensiones_observacion_y_accion(self) -> None:
-        """Comprueba parámetros (v4: 98), rango de observación (13) y acción."""
+        """Comprueba los 105 parámetros, 13 entradas y tres mandos. Devuelve None."""
         env = Coches()
-        self.assertEqual(env.red.n_parametros, 98)
+        self.assertEqual(env.red.n_parametros, N_PARAMETROS_V5)
         self.assertEqual(env.n_entradas, 13)
 
         env.reset(seed=10)
@@ -24,13 +25,90 @@ class TestCochesBasico(unittest.TestCase):
         self.assertTrue(np.all(obs >= 0.0))
         self.assertTrue(np.all(obs <= 1.0))
 
-        steer, v_target = env.accion_desde_salida(np.array([0.0, 0.0]))
-        self.assertAlmostEqual(steer, 0.0, places=9)
-        self.assertAlmostEqual(
-            v_target,
-            (env.v_rev + env.v_max) / 2.0,
-            places=9,
-        )
+        self.assertEqual(env.accion_desde_salida(np.zeros(3)), (0.0, 0.5, 0.5))
+
+
+class TestCochesPedales(unittest.TestCase):
+    """Comprueba la física y la compatibilidad de los pedales separados."""
+
+    def test_freno_sin_consumo_de_acelerador(self) -> None:
+        """Comprueba el consumo en kg al frenar con u=0 y devuelve None."""
+        coche = Coches(pits_activo=False, c1=10.0)
+        coche.v = 12.0
+        combustible = coche.combustible
+        coche.paso((0.0, 0.0, 0.7))
+        esperado = (coche.c0 + coche.c2 * coche.v**2) * coche.DT
+        self.assertAlmostEqual(combustible - coche.combustible, esperado, places=12)
+
+    def test_freno_parcial_detiene_sin_invertir(self) -> None:
+        """Comprueba que b=0.5 detiene el auto con u=0 y devuelve None."""
+        coche = Coches(pits_activo=False)
+        coche.v = 2.0
+        for _ in range(30):
+            anterior = coche.v
+            coche.paso((0.0, 0.0, 0.5))
+            self.assertLessEqual(coche.v, anterior)
+            self.assertGreaterEqual(coche.v, 0.0)
+        self.assertEqual(coche.v, 0.0)
+
+    def test_freno_a_fondo_activa_reversa(self) -> None:
+        """Comprueba el límite de −3 m/s con freno sostenido y devuelve None."""
+        coche = Coches(pits_activo=False, k_arrastre=0.0)
+        for _ in range(35):
+            coche.paso((0.0, 0.0, 1.0))
+        self.assertEqual(coche.v, -3.0)
+        coche.paso((0.0, 0.0, 0.5))
+        self.assertGreater(coche.v, -3.0)
+
+    def test_pedales_del_carril_de_pits(self) -> None:
+        """Comprueba freno en el carril y al acercarse al box. Devuelve None."""
+        coche = Coches()
+        coche.v = coche.pit_v_max + 2.0
+        _, u, b = coche._accion_pits((0.5, 1.0, 0.0))
+        self.assertEqual(u, 0.0)
+        self.assertGreater(b, 0.0)
+        coche.v = coche.pit_v_max - 2.0
+        _, u, b = coche._accion_pits((0.5, 0.0, 1.0))
+        self.assertGreater(u, 0.0)
+        self.assertEqual(b, 0.0)
+        coche._pits_recorrido = coche.pit_box_progreso - 2.0
+        _, u, b = coche._accion_pits((0.5, 1.0, 0.0))
+        self.assertEqual(u, 0.0)
+        self.assertGreater(b, 0.0)
+
+    def test_expansion_conserva_las_dos_primeras_salidas(self) -> None:
+        """Comprueba capas, mandos equivalentes y freno inicial. Devuelve None."""
+        anterior, nuevo = Coches(n_salidas=2), Coches()
+        rng = np.random.default_rng(37)
+        genoma = rng.normal(size=anterior.red.n_parametros)
+        expandido = nuevo.adaptar_genoma(genoma)
+        np.testing.assert_array_equal(genoma[:84], expandido[:84])
+        for obs in rng.uniform(size=(5, nuevo.n_entradas)):
+            salida_anterior = anterior.red.forward(genoma, obs)
+            salida_nueva = nuevo.red.forward(expandido, obs)
+            np.testing.assert_array_equal(salida_anterior, salida_nueva[:2])
+            steer, velocidad_objetivo = anterior.accion_desde_salida(salida_anterior)
+            steer_nuevo, u, b = nuevo.accion_desde_salida(salida_nueva)
+            self.assertEqual(steer_nuevo, steer)
+            self.assertAlmostEqual(
+                u, (velocidad_objetivo - anterior.v_rev) / (anterior.v_max - anterior.v_rev)
+            )
+            self.assertAlmostEqual(b, 0.002472623, places=9)
+
+    def test_genoma_legacy_corre_en_escalar_y_flota(self) -> None:
+        """Corre diez pasos con un genoma sintético de 98 y devuelve None."""
+        genoma = np.zeros(98)
+        pista = Coches().pista
+        escalar = Carrera(pista, [genoma], max_pasos=10, pits_activo=False)
+        lote = Carrera(pista, [genoma], max_pasos=10, pits_activo=False, usar_flota=True)
+        for _ in range(10):
+            escalar.paso()
+            lote.paso()
+        self.assertEqual(escalar.coches[0].capas, [13, 6, 2])
+        self.assertEqual(lote.salidas[0].shape, (2,))
+        self.assertEqual(lote.coches[0].pasos, 10)
+        self.assertGreater(escalar.coches[0].v, 0.0)
+        self.assertAlmostEqual(escalar.coches[0].v, lote.coches[0].v, places=12)
 
 
 class TestCochesEpisodio(unittest.TestCase):
@@ -358,7 +436,7 @@ class TestEntrenamientoSmoke(unittest.TestCase):
             self.assertLessEqual(maximos[g], maximos[g + 1])
 
         self.assertGreater(resultado["mejor_aptitud"], 0.0)
-        self.assertEqual(len(resultado["mejor_genoma"]), 98)
+        self.assertEqual(len(resultado["mejor_genoma"]), N_PARAMETROS_V5)
 
 
 if __name__ == "__main__":

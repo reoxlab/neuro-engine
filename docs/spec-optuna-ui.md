@@ -76,9 +76,10 @@ Nada de dos listas distintas de parámetros.
 
 ### 1.2 Pits — estrategia del muro v1 (ajustable; UI + Optuna)
 
-Son las decisiones de `debe_parar` / `decidir_pits` / `decidir_muro` en
-`Coches`. Hoy: parar si F < consumo_vuelta + margen, W < 0.6 o D ≥ 0.7;
-al parar: llenar el tanque, reparar k_rep·D, cambiar ruedas siempre.
+Se decide entrar a pits si el combustible disponible es menor que el consumo
+estimado por vuelta más el margen, si el desgaste restante baja de 0.6 o si
+el daño llega a 0.7. Por defecto se llena el tanque, se repara el daño y se
+cambian las ruedas según el plan de stints.
 
 | Parámetro | Defecto | Rango UI | Rango Optuna | Notas |
 |---|---|---|---|---|
@@ -87,23 +88,62 @@ al parar: llenar el tanque, reparar k_rep·D, cambiar ruedas siempre.
 | pit_margen_combustible | 5.0 | 0–30 | 0–15 (kg) | margen extra sobre 1 vuelta |
 | d_umbral_parada | 0.7 | 0.3–0.95 | 0.50–0.90 | D ≥ umbral → parada obligada |
 | pit_ventana_decision | 80.0 | 10–200 | 20–150 (m) | metros antes de la entrada donde se decide |
-| gas_objetivo_frac | 1.0 | 0.5–1.0 | 0.50–1.00 | NUEVO: fracción del depósito a cargar en parada (hoy siempre 1.0 = llenar); `decidir_muro` e `iniciar_parada` lo usan |
-| cambio_ruedas | True | {sí, no} | categórico | NUEVO: si False, la parada no cambia ruedas (ahorra pit_tiempo_llantas) |
-| reparar_en_parada | True | {sí, no} | categórico | NUEVO: si False, la parada no repara (ahorra k_rep·D); el daño sigue |
+| gas_objetivo_frac | 1.0 | 0.5–1.0 | 0.50–1.00 | Fracción objetivo de la capacidad del depósito. Se llena con 1.0. |
+| cambio_ruedas | True | {sí, no} | categórico | Se omiten las llantas cuando es False. Se ahorra tiempo si limitaban el servicio. |
+| reparar_en_parada | True | {sí, no} | categórico | Se conserva el daño cuando es False. Se ahorra tiempo si la reparación limitaba el servicio. |
+| pit_caudal | 40.0 | 10–80 | 20–60 | caudal de combustible (kg/s) |
+| pit_tiempo_llantas | 2.0 | 0.5–5.0 | 1.5–3.0 | duración del cambio de llantas (s) |
+| k_rep | 4.0 | 0–12 | 2–8 | segundos de reparación por unidad de daño |
+| compuesto_inicial | medio | blando, medio, duro | — | Compuesto de salida |
+| plan_compuestos | (medio,) | Secuencia de nombres de la tabla | — | Un compuesto por parada |
+
+Se ejecutan la reparación, el repostaje y el cambio de llantas en paralelo.
+Se mide la duración del servicio como el máximo de los tres tiempos,
+redondeado hacia arriba a pasos de simulación de 1/60 s. Se asigna
+`parada_fase = "servicio"` hasta que terminen las tres tareas. Con los
+valores por defecto, cargar 120 kg toma 3 s y reparar un daño de 1.0 toma
+4 s. El servicio más largo con esos valores dura 4 s.
+
+Se fija «mucho tiempo en pits» en más de **5 s por parada** de servicio.
+Se obtiene al sumar 1 s al p95 medido de 3.2883 s y redondear hacia arriba
+al segundo entero. En el corto oficial de Mónaco de 10 vueltas, con ReoxLab
+v5, semilla 42, 120 kg, pits y daño activos, se midieron 34 paradas con el
+modelo en paralelo. La media fue 2.5686 s, el máximo 3.5000 s y el máximo
+sin reparación 2.3667 s. Se reprodujeron los resultados al repetir el heat
+con `scripts/medir_paradas.py`.
+
+Francisco Peña Gallardo aprobó los siguientes valores fijos el 2026-12-01.
+Se usa `COMPUESTOS` de `hiperparametros.py` para validar nombres y obtener
+el agarre normalizado y el multiplicador de desgaste.
+
+| Compuesto | Agarre (μ) | Multiplicador de desgaste |
+|---|---:|---:|
+| blando | 1.10 | 1.8 |
+| medio | 1.00 | 1.0 |
+| duro | 0.92 | 0.6 |
+
+Entrenar debe exponer `compuesto_inicial` y la secuencia ordenada
+`plan_compuestos`. El muro selecciona el elemento en el índice igual al
+número de paradas completadas. La primera parada usa el índice cero y, si
+se agota la secuencia, se repite el último elemento. Con el plan vacío se
+conserva el compuesto montado. Se aplica la selección al finalizar el
+cambio de llantas y se restablece el desgaste a 1.0. Si se deshabilita el
+cambio de llantas, se conserva el compuesto y el desgaste acumulado.
+
+En Entrenar, el compuesto inicial es el campo `compuesto` de sesión (una sola fuente: `compuesto_inicial` del motor se mapea a él) y el plan es un campo de texto "blando,medio,duro" que se parsea al guardar.
 
 ### 1.3 Reglamento — constantes físicas (NO ajustables; NO en UI; NO en Optuna)
 
 Marcadas en el módulo con `es_reglamento=True` y documentadas como tales.
-No se tocan sin avisar a Francisco. Lista cerrada:
+No se tocan sin avisar a Francisco. Lista cerrada de 34 constantes:
 
-- Carril: `pit_v_max` (60 km/h), `pit_caudal` (12 kg/s),
-  `pit_tiempo_llantas` (2.5 s), `pit_long_entrada/salida` (50 m),
+- Carril: `pit_v_max` (60 km/h), `pit_long_entrada/salida` (50 m),
   `pit_semiancho` (3.0 m), `pit_separacion` (1.0 m).
-- Daño/retiro: `d_umbral_retiro` (1.0, DNF), `k_dano`, `k_fuga`, `k_rep`,
+- Daño/retiro: `d_umbral_retiro` (1.0, DNF), `k_dano`, `k_fuga`,
   `DANO_DEGRADA_FRENO/GIRO/VMAX`.
 - Física del auto: `DT`, `LARGO/ANCHO_AUTO`, `v_max`, `v_min`, `omega_max`,
   `a_lat_max`, `tau_acel`, `tau_freno`, `M_BASE`, `C0/C1/C2`, `k_rodadura`,
-  `k_desgaste`, `k_comp`, `mu_compuesto`, `F_max` (capacidad 120 kg).
+  `k_desgaste`, `F_max` (capacidad 120 kg).
 - Reglas de carrera: `AUTOS_POR_HEAT` (20), `CLASIFICACION_MIN_VUELTAS` (1),
   `VUELTAS_CORTO` (10), `GRACIA_TRAS_PRIMERO_PASOS` (3600), semillas oficiales.
 
@@ -139,11 +179,8 @@ No se tocan sin avisar a Francisco. Lista cerrada:
    `cambio_ruedas=True`, `reparar_en_parada=True` (+ los de pits que ya
    existen: se mantienen sus nombres). `self.capas = [n_entradas, n_oculta, 2]`.
    `decidir_muro`: `gas_objetivo_kg = F_max · gas_objetivo_frac`;
-   `cambio_ruedas` y `reparar_en_parada` condicionan las salidas y
-   `iniciar_parada` (sin cambio de ruedas no se suma `pit_tiempo_llantas`;
-   sin reparación no se suma `k_rep·D` ni se repara). Sin cambios de
-   comportamiento con los valores por defecto (compatibilidad: todos los
-   tests y corridas existentes deben seguir dando lo mismo).
+   `cambio_ruedas` y `reparar_en_parada` condicionan las tareas activas
+   de `iniciar_parada`. Se ejecutan en paralelo con los valores de §1.2.
 3. `Carrera.__init__`: kwargs passthrough `n_oculta`, pit-estrategia y
    `coef_*` (se pasan a cada `Coches`; los coef. se usan en la aptitud del heat).
 4. `evaluar_poblacion_heats`: nuevos kwargs `pista=None` (defecto Mónaco),
@@ -152,7 +189,7 @@ No se tocan sin avisar a Francisco. Lista cerrada:
    `a·s_total + bonus_vuelta·vueltas + b·adelantamientos + c·(1 si ganador
    del heat) − d·n_choques`. `c` solo la cobra el ganador del heat.
 5. `entrenar.py` CLI: flags `--n-oculta`, `--coef-b/c/d`, `--bonus-vuelta`,
-   `--tam-heat` (heats), `--stall-pasos`, `--stall-avance`, `--pit-*` (los 8
+   `--tam-heat` (heats), `--stall-pasos`, `--stall-avance`, `--pit-*` (los 11
    de §1.2), `--gas-objetivo-frac`, `--sin-cambio-ruedas`,
    `--sin-reparar`. Valores por defecto = comportamiento actual.
 6. `ConfigEvolucion`: sin cambios (la red no es evolución); `entrenar()`
@@ -191,7 +228,7 @@ No se tocan sin avisar a Francisco. Lista cerrada:
      semilla, combustible, max_pasos) y los nuevos: p_mut, sigma_ini,
      sigma_fin, decaimiento, torneo, élites, exploradores, sigma_explorador,
      escala_ini, capa oculta, coef. b/c/d, bonus vuelta, tamaño heat,
-     stall pasos/avance, y los 8 de pits. Total ~30 campos.
+     stall pasos/avance, y los 11 de pits. Total ~30 campos.
    - **Una sola pantalla Entrenar con scroll**: `dibujar_editor` hace scroll
      vertical como `dibujar_lista` (↑↓ mueve el cursor y desplaza la vista);
      los campos fuera de pantalla no se dibujan. Teclado y ratón como hoy.
@@ -242,8 +279,11 @@ No se tocan sin avisar a Francisco. Lista cerrada:
 ## 5. Criterios de aceptación
 
 - [ ] `pytest`/`unittest` en verde en ambos repos (motor y juego).
-- [ ] Con valores por defecto, entrenar/heats/currículo dan EXACTO lo mismo
-      que antes (compatibilidad; el heat oficial v4 sigue en 3466.43).
+- [ ] Se repite el corto oficial v5 con resultados idénticos. El servicio
+      tiene media ≤4 s, p95 ≤5 s y máximo sin reparación ≤5 s. Reparar el
+      daño máximo y llenar un depósito vacío toma al menos 1 s más que
+      cambiar solo las llantas. El objetivo de combustible modifica la
+      duración cuando domina el repostaje.
 - [ ] La UI Entrenar expone los ~30 campos con scroll, valida rangos y tope,
       guarda por escudería y por jugador, y carga el preset de Optuna.
 - [ ] Identidad (§7): nombre, librea (escudo procedural) y siglas en

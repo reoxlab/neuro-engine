@@ -12,16 +12,38 @@ CAMPOS_COCHE_ENGINE = (
     "coef_a", "coef_b", "coef_c", "coef_d",
 )
 
+# Valores fijos aprobados por Francisco Peña Gallardo el 2026-12-01.
+COMPUESTOS = MappingProxyType({
+    "blando": MappingProxyType({"mu": 1.10, "desgaste": 1.8}),
+    "medio": MappingProxyType({"mu": 1.00, "desgaste": 1.0}),
+    "duro": MappingProxyType({"mu": 0.92, "desgaste": 0.6}),
+})
+
+
+def validar_compuesto(nombre: str) -> str:
+    """Devuelve el nombre aprobado o lanza ValueError si no está en la tabla."""
+    if not isinstance(nombre, str) or nombre not in COMPUESTOS:
+        raise ValueError(f"Compuesto inválido: {nombre!r}.")
+    return nombre
+
+
+def validar_plan_compuestos(plan: tuple[str, ...] | list[str]) -> tuple[str, ...]:
+    """Valida el plan por parada y devuelve una tupla, incluida la opción vacía."""
+    if not isinstance(plan, (tuple, list)):
+        raise ValueError("plan_compuestos debe ser una secuencia de nombres.")
+    return tuple(validar_compuesto(nombre) for nombre in plan)
+
+
 # Catálogo del reglamento. Los valores físicos siguen en sus módulos de origen.
 REGLAMENTO = MappingProxyType({
     nombre: MappingProxyType({"es_reglamento": True})
     for nombre in (
-        "pit_v_max", "pit_caudal", "pit_tiempo_llantas", "pit_long_entrada",
+        "pit_v_max", "pit_long_entrada",
         "pit_long_salida", "pit_semiancho", "pit_separacion", "d_umbral_retiro",
-        "k_dano", "k_fuga", "k_rep", "DANO_DEGRADA_FRENO", "DANO_DEGRADA_GIRO",
+        "k_dano", "k_fuga", "DANO_DEGRADA_FRENO", "DANO_DEGRADA_GIRO",
         "DANO_DEGRADA_VMAX", "DT", "LARGO_AUTO", "ANCHO_AUTO", "v_max", "v_min",
         "omega_max", "a_lat_max", "tau_acel", "tau_freno", "M_BASE", "C0", "C1",
-        "C2", "k_rodadura", "k_desgaste", "k_comp", "mu_compuesto", "F_max",
+        "C2", "k_rodadura", "k_desgaste", "F_max",
         "AUTOS_POR_HEAT", "CLASIFICACION_MIN_VUELTAS", "VUELTAS_CORTO",
         "GRACIA_TRAS_PRIMERO_PASOS", "semillas_oficiales",
     )
@@ -46,14 +68,15 @@ def validar_tope(n_oculta: int, parametros_pits: int = 0) -> None:
         raise ValueError(f"Motor y muro deben sumar como máximo {TOPE_PARAMETROS_COMBINADO} parámetros.")
 
 
-def _campo(defecto, ui, optuna=None, *, opciones=False, fase=None):
+def _campo(defecto, ui, optuna=None, *, opciones=False, fase=None, tipo=None):
     """Devuelve un campo con defecto, rango de UI y dominio de búsqueda por fase.
 
     Opciones distingue categorías de intervalos cerrados. Sin dominio Optuna
-    el campo se mantiene fijo durante el estudio.
+    el campo se mantiene fijo durante el estudio. Tipo indica el tipo
+    cuando el defecto no lo determina.
     """
     return field(default=defecto, metadata={
-        "ui": ui, "optuna": optuna, "opciones": opciones, "fase": fase,
+        "ui": ui, "optuna": optuna, "opciones": opciones, "fase": fase, "tipo": tipo,
     })
 
 
@@ -62,15 +85,18 @@ def _validar(config) -> None:
     for campo in fields(config):
         valor = getattr(config, campo.name)
         dominio = campo.metadata.get("ui")
-        tipo = type(campo.default)
+        tipo = campo.metadata.get("tipo") or type(campo.default)
         if dominio is None:
             continue
         if valor is None and campo.default is None:
             continue
+        if campo.name == "plan_compuestos":
+            validar_plan_compuestos(valor)
+            continue
         if campo.metadata["opciones"]:
             valido = type(valor) is tipo and valor in dominio
         else:
-            tipos = (int, float) if tipo is float else (int,)
+            tipos = (int, float) if tipo is float else (tipo,)
             valido = type(valor) in tipos and dominio[0] <= valor <= dominio[1]
         if not valido:
             raise ValueError(f"{campo.name} fuera de dominio {dominio}: {valor!r}.")
@@ -122,10 +148,16 @@ class HiperparametrosPits:
     gas_objetivo_frac: float = _campo(1.0, (0.5, 1.0), (0.5, 1.0), fase=2)
     cambio_ruedas: bool = _campo(True, (True, False), (True, False), opciones=True, fase=2)
     reparar_en_parada: bool = _campo(True, (True, False), (True, False), opciones=True, fase=2)
+    compuesto_inicial: str = _campo("medio", tuple(COMPUESTOS), opciones=True)
+    plan_compuestos: tuple[str, ...] = _campo(("medio",), tuple(COMPUESTOS), opciones=True)
+    pit_caudal: float = _campo(40.0, (10, 80), (20.0, 60.0), fase=2)
+    pit_tiempo_llantas: float = _campo(2.0, (0.5, 5.0), (1.5, 3.0), fase=2)
+    k_rep: float = _campo(4.0, (0, 12), (2.0, 8.0), fase=2)
 
     def __post_init__(self) -> None:
-        """Valida los umbrales y las opciones del muro. Devuelve None."""
+        """Valida el muro y normaliza el plan de JSON a tupla. Devuelve None."""
         _validar(self)
+        object.__setattr__(self, "plan_compuestos", tuple(self.plan_compuestos))
 
 
 @dataclass(frozen=True)
@@ -136,7 +168,7 @@ class HiperparametrosSesion:
     generaciones: int = _campo(27, (1, 200))
     semilla: int = _campo(42, (0, 999999))
     tam_heat: int = _campo(20, (1, 20), (5, 20), fase=2)
-    max_pasos: int | None = _campo(None, (60, 20000), (3000, 12000), fase=2)
+    max_pasos: int | None = _campo(None, (60, 20000), (3000, 12000), fase=2, tipo=int)
 
     def __post_init__(self) -> None:
         """Valida la sesión y el identificador de pista. Devuelve None."""

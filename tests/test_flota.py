@@ -46,8 +46,8 @@ def _plantilla_monaco_clima():
     )
 
 
-def _poblacion(rng, n, n_param=98):
-    """Genera n genomas aleatorios del ancho solicitado (v4 por defecto)."""
+def _poblacion(rng, n, n_param=105):
+    """Devuelve n genomas aleatorios de n_param pesos usando el generador rng."""
     return rng.normal(0.0, 0.7, size=(n, n_param))
 
 
@@ -270,7 +270,7 @@ class TestFlotaEquivalencia(unittest.TestCase):
         np.testing.assert_allclose(apt_lote, apt_esc, rtol=0, atol=0)
 
     def test_paso_flota_un_paso_equivale(self):
-        """Un paso por lotes = un paso escalar en estado y observación."""
+        """Comprueba estado, observación y tres salidas tras un paso. Devuelve None."""
         rng = np.random.default_rng(17)
         poblacion = _poblacion(rng, 4)
         plantilla = _plantilla_monaco_clima()
@@ -305,6 +305,27 @@ class TestFlotaEquivalencia(unittest.TestCase):
             np.testing.assert_allclose(
                 flota.salida_out[k], salida, rtol=0, atol=1e-12
             )
+
+    def test_paridad_de_pedales_con_dano_y_reversa(self):
+        """Compara quince pasos al frenar, retroceder y rodar en pista. Devuelve None."""
+        coches = [Coches(pits_activo=False) for _ in range(3)]
+        genomas = np.zeros((len(coches), coches[0].red.n_parametros))
+        genomas[:, -2] = -1000.0  # Acelerador exactamente cero en float64.
+        genomas[:, -1] = (0.0, 8.0, -1000.0)
+        coches[0].v, coches[0].dano = 10.0, 0.3
+        coches[2].v, coches[2].combustible = 6.0, 0.0
+        flota = Flota.desde_coches(coches, genomas)
+        for _ in range(15):
+            flota.paso()
+            for i, (coche, genoma) in enumerate(zip(coches, genomas)):
+                salida = coche.red.forward(genoma, coche.observacion())
+                coche.paso(coche.accion_desde_salida(salida))
+                self.assertAlmostEqual(flota.v[i], coche.v, places=12)
+                self.assertAlmostEqual(flota.combustible[i], coche.combustible, places=12)
+                self.assertAlmostEqual(flota.desgaste[i], coche.desgaste, places=12)
+        self.assertLess(coches[0].v, 10.0)
+        self.assertLess(coches[1].v, 0.0)
+        self.assertLess(coches[2].v, 6.0)
 
     def test_penalizacion_choque_no_diverge(self):
         """La constante de aptitud de la flota es la de Coches."""
@@ -648,12 +669,12 @@ class TestFlotaVueltasFrenada(unittest.TestCase):
         genoma = _genoma_vueltas()
         poblacion = np.array([genoma, genoma])
         semillas = [42, 43]
-        plantilla = Coches(pista=pista, max_pasos=1500, pits_activo=False)
+        plantilla = Coches(pista=pista, max_pasos=1500, pits_activo=False, n_salidas=2)
         apt_lote, tel_lote = evaluar_poblacion_lote(
             plantilla, poblacion, semillas, max_pasos=1500
         )
         apt_esc, tel_esc = _episodios_escalares(
-            lambda: Coches(pista=pista, max_pasos=1500, pits_activo=False), poblacion, semillas
+            lambda: Coches(pista=pista, max_pasos=1500, pits_activo=False, n_salidas=2), poblacion, semillas
         )
         self.assertGreaterEqual(int(tel_lote[0]["vueltas"]), 1)
         self.assertGreaterEqual(int(tel_esc[0]["vueltas"]), 1)
@@ -666,12 +687,12 @@ class TestFlotaVueltasFrenada(unittest.TestCase):
         genoma = _genoma_freno()
         poblacion = np.array([genoma])
         semillas = [42]
-        plantilla = Coches(pista=pista_por_defecto(), max_pasos=1500, pits_activo=False)
+        plantilla = Coches(pista=pista_por_defecto(), max_pasos=1500, pits_activo=False, n_salidas=2)
         apt_lote, tel_lote = evaluar_poblacion_lote(
             plantilla, poblacion, semillas, max_pasos=1500
         )
         apt_esc, tel_esc = _episodios_escalares(
-            lambda: Coches(pista=pista_por_defecto(), max_pasos=1500, pits_activo=False),
+            lambda: Coches(pista=pista_por_defecto(), max_pasos=1500, pits_activo=False, n_salidas=2),
             poblacion, semillas,
         )
         self.assertIsNotNone(tel_lote[0]["t_frenada"])

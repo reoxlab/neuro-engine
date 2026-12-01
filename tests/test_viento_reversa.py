@@ -227,7 +227,7 @@ class TestLegacyYCheckpoint(unittest.TestCase):
         self.assertTrue(np.all(genoma80[48:60] == 0.0))
 
         env_v1 = Coches(legacy=True)
-        env_v2 = Coches(combustible_en_obs=False)
+        env_v2 = Coches(combustible_en_obs=False, n_salidas=2)
         env_v1.reset(seed=9)
         env_v2.reset(seed=9)
         # La entrada 7 se normaliza distinto en v1 (v/v_max) y v2
@@ -251,7 +251,7 @@ class TestLegacyYCheckpoint(unittest.TestCase):
         expandida = expandir_poblacion_a_v3(poblacion)
         self.assertEqual(expandida.shape, (200, 86))
 
-        env = Coches(trafico_en_obs=False)
+        env = Coches(trafico_en_obs=False, n_salidas=2)
         self.assertEqual(env.red.n_parametros, 86)
         res = env.ejecutar_episodio(expandida[0], max_pasos=600, seed=42)
         self.assertTrue(math.isfinite(res["aptitud"]))
@@ -266,7 +266,7 @@ class TestLegacyYCheckpoint(unittest.TestCase):
 
     def test_episodio_v2_genoma_80_y_68_adaptado(self) -> None:
         """En v2 (combustible_en_obs=False, 80) corre un genoma de 80 y uno de 68 adaptado."""
-        env_v2 = Coches(combustible_en_obs=False)
+        env_v2 = Coches(combustible_en_obs=False, n_salidas=2)
         self.assertEqual(env_v2.n_entradas, 10)
         self.assertEqual(env_v2.red.n_parametros, 80)
 

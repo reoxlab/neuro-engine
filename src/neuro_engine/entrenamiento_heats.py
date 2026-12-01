@@ -45,6 +45,8 @@ def evaluar_poblacion_heats(
     max_pasos: int = MAX_PASOS_HEAT,
     tam_heat: int = AUTOS_POR_HEAT,
     vueltas: np.ndarray | None = None,
+    adelantamientos: np.ndarray | None = None,
+    choques: np.ndarray | None = None,
     pista: Pista | None = None,
     clave_clima: str = "monaco",
     coef_a: float = ENGINE_DEFECTO.coef_a,
@@ -67,6 +69,9 @@ def evaluar_poblacion_heats(
     pasos y metros. N_oculta y pits configuran la red y el muro. Cada heat dura hasta
     max_pasos y usa contactos entre autos solo si colisiones es True. Si se
     proporciona vueltas, escribe los conteos en ese arreglo, en orden original.
+    Los arreglos opcionales adelantamientos y choques siguen el mismo patrón:
+    si se proporcionan, reciben por auto las mejoras de puesto acumuladas y
+    los contactos penalizados del heat, en orden original.
     """
     if n_oculta == ENGINE_DEFECTO.n_oculta:
         poblacion = expandir_poblacion_a_v4(poblacion)
@@ -78,6 +83,9 @@ def evaluar_poblacion_heats(
         raise ValueError("Se requiere una población finita y un límite de pasos positivo.")
     if tam_heat < 1 or (vueltas is not None and vueltas.shape != (len(poblacion),)):
         raise ValueError("Tamaño de heat o arreglo de vueltas inválido.")
+    for nombre, arreglo in (("adelantamientos", adelantamientos), ("choques", choques)):
+        if arreglo is not None and arreglo.shape != (len(poblacion),):
+            raise ValueError(f"Tamaño de heat o arreglo de {nombre} inválido.")
     orden = np.random.default_rng(semilla_generacion).permutation(len(poblacion))
     aptitudes = np.empty(len(poblacion), dtype=np.float64)
     pista = pista_monaco() if pista is None else pista
@@ -101,6 +109,10 @@ def evaluar_poblacion_heats(
         for i, (indice, coche) in enumerate(zip(indices, carrera.coches)):
             if vueltas is not None:
                 vueltas[indice] = coche.vueltas
+            if adelantamientos is not None:
+                adelantamientos[indice] = carrera.adelantamientos[i]
+            if choques is not None:
+                choques[indice] = coche.n_choques
             aptitud = (
                 coef_a * coche.s_total + bonus_vuelta * coche.vueltas
                 + coef_b * carrera.adelantamientos[i]

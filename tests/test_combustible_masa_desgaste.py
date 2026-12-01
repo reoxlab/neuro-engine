@@ -30,8 +30,8 @@ class TestCombustible(unittest.TestCase):
     """Consumo de combustible, observación v3 y comportamiento con depósito vacío."""
 
     def test_combustible_empieza_lleno_y_entra_en_obs(self) -> None:
-        """En reset() F = F_max y obs[10] = 1.0; v2 (combustible_en_obs=False) tiene 10."""
-        env = Coches(trafico_en_obs=False)
+        """Comprueba el depósito lleno y las observaciones legacy v2 y v3. Devuelve None."""
+        env = Coches(trafico_en_obs=False, n_salidas=2)
         env.reset(seed=1)
         self.assertEqual(env.n_entradas, 11)
         self.assertEqual(env.red.n_parametros, N_PARAMETROS_V3)
@@ -43,7 +43,7 @@ class TestCombustible(unittest.TestCase):
         env.combustible = 0.5 * env.F_max
         self.assertAlmostEqual(env.observacion()[10], 0.5)
 
-        env_v2 = Coches(combustible_en_obs=False)
+        env_v2 = Coches(combustible_en_obs=False, n_salidas=2)
         self.assertEqual(env_v2.n_entradas, 10)
         self.assertEqual(env_v2.red.n_parametros, N_PARAMETROS_V2)
         self.assertEqual(env_v2.observacion().shape, (10,))
@@ -262,7 +262,7 @@ class TestCompatibilidadV3(unittest.TestCase):
         self.assertEqual(generacion, 27)
         self.assertEqual(poblacion.shape, (200, N_PARAMETROS_V1))
 
-        env_v3 = Coches(trafico_en_obs=False)
+        env_v3 = Coches(trafico_en_obs=False, n_salidas=2)
         self.assertEqual(env_v3.red.n_parametros, N_PARAMETROS_V3)
 
         g68 = poblacion[0]
@@ -292,7 +292,7 @@ class TestCompatibilidadV3(unittest.TestCase):
         """entrenar() reanuda poblaciones de 68 y 80 parámetros sobre Coches v3 (86)."""
         rng = np.random.default_rng(5)
         cfg = ConfigEvolucion(tam_poblacion=6, n_elites=1, n_exploradores=1)
-        env = Coches(max_pasos=100, trafico_en_obs=False)
+        env = Coches(max_pasos=100, trafico_en_obs=False, n_salidas=2)
         for n_cols in (N_PARAMETROS_V1, N_PARAMETROS_V2):
             pob_ini = rng.normal(0.0, 0.5, size=(cfg.tam_poblacion, n_cols))
             res = entrenar(

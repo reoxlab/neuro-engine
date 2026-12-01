@@ -208,11 +208,18 @@ def _calentar_rayos_distancia() -> np.ndarray:
 
 @registrar("forward_jit")
 def _calentar_forward_jit() -> np.ndarray:
-    # Red 11 -> 6 -> 2 (Coches, observación v3). La firma compilada depende
-    # solo de los dtypes (float64 / int64), no del número de capas, así que
-    # una llamada cubre también las redes 8 -> 6 -> 2 y 10 -> 6 -> 2.
-    red = Red([11, 6, 2])
-    return red.forward(np.zeros(86, dtype=np.float64), np.zeros(11, dtype=np.float64))
+    """Devuelve tres salidas de una red 13→6→3 con genoma y observación a cero.
+
+    No recibe parámetros. Numba reutiliza la firma para otros anchos con
+    los mismos tipos de entrada.
+    """
+    from .hiperparametros import ENGINE_DEFECTO
+
+    red = Red([13, ENGINE_DEFECTO.n_oculta, 3])
+    return red.forward(
+        np.zeros(red.n_parametros, dtype=np.float64),
+        np.zeros(13, dtype=np.float64),
+    )
 
 
 @registrar("proyectar_jit")

@@ -67,7 +67,7 @@ def test_fantasmas_y_adelantamiento(usar_flota):
 
 def test_flota_v4_solitario():
     """Comprueba la observación y la salida con pesos de tráfico distintos de cero."""
-    coche = Coches()
+    coche = Coches(n_salidas=2)
     genoma = np.random.default_rng(1).normal(0, 0.1, 98)
     observacion = coche.observacion()
     flota = Flota.desde_coches([coche], [genoma])

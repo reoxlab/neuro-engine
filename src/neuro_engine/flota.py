@@ -35,7 +35,8 @@ Equivalencia con el camino escalar
 -----------------------------------
 El kernel por auto (:func:`_paso_un_auto_jit`) replica ``Coches.paso`` y
 ``Coches.observacion`` paso a paso y en el mismo orden: fracción de
-acelerador, inercia de primer orden escalada por masa, arrastre por viento
+acelerador y freno por separado o inercia de primer orden en modo legacy,
+arrastre por viento
 relativo, rodadura sin combustible, tope de frenada ``μ·g``, giro con
 ``omega_lim`` y atenuación a baja velocidad, consumo y desgaste, integración
 + empuje lateral, ``t_95`` con historial, progreso monótono y vueltas,
@@ -97,6 +98,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from numba import njit, prange
 
+from .ambientes.coches import integrar_pedales
 from .clima import r_max_efectivo, ruido_rayo
 from .colisiones import obb_choca_muros_jit
 from .hiperparametros import ENGINE_DEFECTO
@@ -637,7 +639,7 @@ def _paso_un_auto_jit(
         obs_out[i, 11] = 1.0 if trafico is None else trafico[i, 0]
         obs_out[i, 12] = 1.0 if trafico is None else trafico[i, 1]
 
-    # --- Red + acción (tanh en dirección, sigmoid estable en velocidad). ---
+    # --- Red + acción (tanh en dirección y función logística en los mandos). ---
     salida = forward_jit(
         genomas[i], obs_out[i], capas_arr, offsets_arr, activaciones_arr
     )
@@ -650,6 +652,9 @@ def _paso_un_auto_jit(
     else:
         ez = math.exp(z1)
         sig = ez / (1.0 + ez)
+    pedales = salida.shape[0] == 3
+    if pedales:
+        salida_out[i, 2] = salida[2]
     if reversa == 1:
         v_target = v_rev + sig * (v_max - v_rev)
     else:
@@ -665,58 +670,73 @@ def _paso_un_auto_jit(
     omega_max_ef = omega_max * (1.0 - d_degrada_giro * dano[i])
     v_max_ef = v_max * (1.0 - d_degrada_vmax * dano[i])
 
-    if reversa == 1:
-        if v_target > 0.0:
-            u = v_target / v_max if v_max > 0.0 else 0.0
-            if u < 0.0:
-                u = 0.0
-            elif u > 1.0:
-                u = 1.0
-        elif v_target < 0.0:
-            abs_rev = -v_rev
-            u = -v_target / abs_rev if abs_rev > 0.0 else 0.0
-            if u < 0.0:
-                u = 0.0
-            elif u > 1.0:
-                u = 1.0
-        else:
-            u = 0.0
-    else:
-        rango = v_max - v_min
-        u = (v_target - v_min) / rango if rango > 0.0 else 0.0
-        if u < 0.0:
-            u = 0.0
-        elif u > 1.0:
-            u = 1.0
-
     sin_combustible = combustible[i] <= 0.0
-    if sin_combustible:
-        u = 0.0
-        v_target = v_antes
+    if pedales:
+        u = 0.0 if sin_combustible else sig
+        z2 = salida[2]
+        if z2 >= 0.0:
+            b = 1.0 / (1.0 + math.exp(-z2))
+        else:
+            ez = math.exp(z2)
+            b = ez / (1.0 + ez)
+        v_nueva = integrar_pedales(
+            v_antes, u, b, dt,
+            v_max / (tau_acel * factor_masa),
+            v_max / (tau_freno * factor_masa),
+            mu_freno_ef * g_grav,
+            reversa == 1 and not sin_combustible,
+        )
+        frenando = False
+    else:
+        if reversa == 1:
+            if v_target > 0.0:
+                u = v_target / v_max if v_max > 0.0 else 0.0
+                if u < 0.0:
+                    u = 0.0
+                elif u > 1.0:
+                    u = 1.0
+            elif v_target < 0.0:
+                abs_rev = -v_rev
+                u = -v_target / abs_rev if abs_rev > 0.0 else 0.0
+                if u < 0.0:
+                    u = 0.0
+                elif u > 1.0:
+                    u = 1.0
+            else:
+                u = 0.0
+        else:
+            rango = v_max - v_min
+            u = (v_target - v_min) / rango if rango > 0.0 else 0.0
+            if u < 0.0:
+                u = 0.0
+            elif u > 1.0:
+                u = 1.0
 
-    # 1. Inercia longitudinal de primer orden escalada por masa.
-    # Frenar es reducir |v| (igual que en Coches.paso): con v_antes < 0,
-    # acelerar hacia atras NO es frenar y frenar desde reversa SI lo es.
-    frenando = (v_antes > 0.0 and v_target < v_antes) or (
-        v_antes < 0.0 and v_target > v_antes
-    )
-    tau_base = tau_freno if frenando else tau_acel
-    tau_ef = tau_base * factor_masa
-    v_nueva = v_antes + (v_target - v_antes) * (1.0 - math.exp(-dt / tau_ef))
+        if sin_combustible:
+            u = 0.0
+            v_target = v_antes
+
+        # 1. Inercia longitudinal de primer orden escalada por masa.
+        # Frenar es reducir |v| (igual que en Coches.paso): con v_antes < 0,
+        # acelerar hacia atras NO es frenar y frenar desde reversa SI lo es.
+        frenando = (v_antes > 0.0 and v_target < v_antes) or (
+            v_antes < 0.0 and v_target > v_antes
+        )
+        tau_base = tau_freno if frenando else tau_acel
+        tau_ef = tau_base * factor_masa
+        v_nueva = v_antes + (v_target - v_antes) * (1.0 - math.exp(-dt / tau_ef))
 
     # 1b. Arrastre por viento relativo + empuje lateral.
-    v_rel_x = v_nueva * ux - wx
-    v_rel_y = v_nueva * uy - wy
+    v_arrastre = v_antes if pedales else v_nueva
+    v_rel_x = v_arrastre * ux - wx
+    v_rel_y = v_arrastre * uy - wy
     mod_v_rel = math.hypot(v_rel_x, v_rel_y)
     v_rel_long = v_rel_x * ux + v_rel_y * uy
+    permite_reversa = reversa == 1 and (not pedales or v_antes < 0.0 or v_nueva < 0.0)
+    piso_v = v_rev if permite_reversa else 0.0
     v_nueva += -k_arrastre * mod_v_rel * v_rel_long * dt
-    # Recorte siempre (no solo con viento): el piso es v_rev con
-    # reversa y 0.0 sin ella (igual que en Coches.paso).
-    piso_v = v_rev if reversa == 1 else 0.0
-    if v_nueva < piso_v:
-        v_nueva = piso_v
-    elif v_nueva > v_max_ef:
-        v_nueva = v_max_ef
+    if not pedales:
+        v_nueva = min(v_max_ef, max(piso_v, v_nueva))
     w_lat = wx * nx + wy * ny
 
     # 1c. Rodadura extra solo sin combustible.
@@ -728,6 +748,9 @@ def _paso_un_auto_jit(
             v_nueva -= dv_rod
         else:
             v_nueva += dv_rod
+
+    if pedales:
+        v_nueva = min(v_max_ef, max(piso_v, v_nueva))
 
     # Tope de frenada sobre la velocidad final, en ambos sentidos
     # (hacia adelante y desde reversa, igual que en Coches.paso).
@@ -754,7 +777,10 @@ def _paso_un_auto_jit(
     rumbo_nuevo = rumbo[i] + theta_dot * dt
 
     # 2b. Consumo de combustible y desgaste de llantas.
-    df_dt = c0 * factor_masa + c1 * u * factor_masa + c2 * (mod_v_rel * mod_v_rel)
+    if pedales:
+        mod_v_rel = math.hypot(v_nueva * ux - wx, v_nueva * uy - wy)
+    factor_consumo = 1.0 if pedales else factor_masa
+    df_dt = c0 * factor_consumo + c1 * u * factor_consumo + c2 * (mod_v_rel * mod_v_rel)
     combustible_nuevo = combustible[i] - df_dt * dt
     if combustible_nuevo < 0.0:
         combustible_nuevo = 0.0
@@ -1268,7 +1294,7 @@ class Flota:
         Args:
             plantilla: ``Coches`` que aporta todos los parámetros.
             genomas: Población ``(N, n_parametros)``; los genomas legacy
-                (68/80/86) se expanden con ``plantilla.adaptar_genoma``.
+                se expanden con ``plantilla.adaptar_genoma`` según la red de la plantilla.
             semillas_episodio: Semilla de episodio por auto (``int``);
                 por defecto 0 para todos.
             semillas_ruido: Base de ruido por auto; por defecto
@@ -1318,6 +1344,7 @@ class Flota:
         self._nieve = float(plantilla.nieve_mm_h)
         self._m_base = float(plantilla.m_base)
         self._mu_compuesto = float(plantilla.mu_compuesto)
+        self._compuesto = plantilla.compuesto
 
         # Estado SoA.
         self.x = np.zeros(n, dtype=np.float64)
@@ -1347,7 +1374,7 @@ class Flota:
         self.retirado = np.zeros(n, dtype=np.bool_)
         self.hist_v = _hist_v_vacio(n, self.max_pasos)
         self.obs_out = np.zeros((n, 13), dtype=np.float64)
-        self.salida_out = np.zeros((n, 2), dtype=np.float64)
+        self.salida_out = np.zeros((n, plantilla.n_salidas), dtype=np.float64)
         # Contadores del sphere tracing (se acumulan en los kernels):
         # pasos de marcha y fallbacks a intersección directa por auto.
         self.st_pasos = np.zeros(n, dtype=np.int64)
@@ -1782,6 +1809,7 @@ class Flota:
                     "n_choques": int(self.n_choques[k]),
                     "en_pits": False,
                     "en_parada": False,
+                    "compuesto": self._compuesto,
                     "paradas_pits": 0,
                     "tiempo_paradas": 0.0,
                     "dano": float(self.dano[k]),

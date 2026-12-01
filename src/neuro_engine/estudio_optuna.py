@@ -43,7 +43,8 @@ def _sugerir(trial: optuna.Trial, fase: int, base: Hiperparametros, piloto: bool
     """Construye la configuración del trial con los dominios de su fase.
 
     Base aporta los campos fijos. En el piloto de fase 2 se fijan los pasos
-    y el tamaño del heat. Sigma_fin se acota por el sigma_ini ya sugerido.
+    y el tamaño del heat. Se acota sigma_fin después del muestreo para
+    mantener la misma distribución de Optuna en todos los trials.
     """
     config = {}
     for seccion in fields(base):
@@ -61,12 +62,12 @@ def _sugerir(trial: optuna.Trial, fase: int, base: Hiperparametros, piloto: bool
                 valores[nombre] = trial.suggest_categorical(nombre, [v for v in dominio if v in ui])
                 continue
             minimo, maximo = max(dominio[0], ui[0]), min(dominio[1], ui[1])
-            if nombre == "sigma_fin":
-                maximo = min(maximo, valores["sigma_ini"])
             if type(dominio[0]) is int:
                 valores[nombre] = trial.suggest_int(nombre, minimo, maximo)
             else:
                 valores[nombre] = trial.suggest_float(nombre, minimo, maximo)
+        if "sigma_fin" in valores:
+            valores["sigma_fin"] = min(valores["sigma_fin"], valores["sigma_ini"])
         config[seccion.name] = replace(grupo, **valores)
     return replace(base, **config)
 
@@ -184,6 +185,25 @@ def _guardar_json(ruta: Path, datos: dict) -> None:
             archivo.write("\n")
             archivo.close()
             temporal.replace(ruta)
+            ruta.chmod(0o644)
+        finally:
+            temporal.unlink(missing_ok=True)
+
+
+def _guardar_texto(ruta: Path, texto: str) -> None:
+    """Guarda texto en ruta mediante un reemplazo atómico, modo 0644.
+
+    Mismo patrón que _guardar_json para que lo lea otro usuario.
+    Devuelve None.
+    """
+    ruta.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(mode="w", dir=ruta.parent, encoding="utf-8", delete=False) as archivo:
+        temporal = Path(archivo.name)
+        try:
+            archivo.write(texto)
+            archivo.close()
+            temporal.replace(ruta)
+            ruta.chmod(0o644)
         finally:
             temporal.unlink(missing_ok=True)
 
@@ -203,7 +223,8 @@ def _buscar(estudio: optuna.Study, base: Hiperparametros, args: argparse.Namespa
     """Evalúa el número solicitado de trials y guarda sus registros en JSON y SQLite.
 
     El coordinador propone candidatos por lotes. Los procesos solo evalúan y
-    los resultados se incorporan en el orden de propuesta.
+    los resultados se incorporan en el orden de propuesta. Para mantener
+    el tamaño de los lotes al reanudar se usa el mismo número de trabajadores.
     """
     with ProcessPoolExecutor(max_workers=args.trabajadores,
                              mp_context=multiprocessing.get_context("spawn")) as procesos:
@@ -324,7 +345,7 @@ def _escribir_informe(estudio: optuna.Study, salida: Path, candidatos: list[dict
                    "", f"El trial {ganador['trial']} obtuvo la mayor aptitud media entre pistas.",
                    "", "```json", json.dumps(ganador["hiperparametros"], indent=2, ensure_ascii=False),
                    "```", ""])
-    (salida / "informe.md").write_text("\n".join(lineas), encoding="utf-8")
+    _guardar_texto(salida / "informe.md", "\n".join(lineas))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -336,7 +357,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fase", type=int, choices=(1, 2), required=True)
     parser.add_argument("--trials", type=int)
-    parser.add_argument("--trabajadores", type=int)
+    parser.add_argument(
+        "--trabajadores", type=int,
+        help="Mantén fijo este valor entre reanudaciones para conservar el tamaño de los lotes.",
+    )
     parser.add_argument("--semillas")
     parser.add_argument("--salida", type=Path, default=Path("estudios/optuna"))
     parser.add_argument("--genomas-v4", type=Path, default=SEMILLAS_REOXLAB)

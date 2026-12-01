@@ -178,6 +178,7 @@ class Ambiente(ABC):
                 break
             obs = self.observacion()
             salida = self.red.forward(genoma, obs)
+            # El ambiente traduce la salida completa según la arquitectura.
             accion = self.accion_desde_salida(salida)
             self.paso(accion)
             pasos += 1

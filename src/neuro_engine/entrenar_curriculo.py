@@ -21,6 +21,9 @@ def main(argv: list[str] | None = None) -> int:
     modo = parser.add_mutually_exclusive_group(required=True)
     modo.add_argument("--etapa", choices=tuple(ETAPAS))
     modo.add_argument("--exportar", action="store_true", help="Exporta la escudería desde C.")
+    parser.add_argument("--sonda", choices=("v5", "v6"), default=None,
+                        help="Sonda de selección para la exportación (v5: un heat corto; v6: 3 heats largos). "
+                             "Solo tiene efecto con --exportar; con --etapa se rechaza.")
     parser.add_argument("--salida", required=True, type=Path)
     parser.add_argument("--resume", type=Path, help="Base del checkpoint, sin extensión.")
     parser.add_argument("--semilla", type=int)
@@ -30,11 +33,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.resume is None or args.semilla is not None or args.generaciones is not None:
             parser.error("La exportación requiere --resume y --salida.")
         try:
-            exportar_escuderia(args.resume, args.salida)
+            exportar_escuderia(args.resume, args.salida, metodo=args.sonda or "v5")
         except (ValueError, OSError) as exc:
             parser.error(str(exc))
         return 0
 
+    if args.sonda is not None:
+        parser.error("--sonda solo tiene efecto con --exportar; con --etapa no se usa ninguna sonda.")
     etapa = ETAPAS[args.etapa]
     generaciones = args.generaciones
     if generaciones is not None and not 1 <= generaciones <= etapa.generaciones:
