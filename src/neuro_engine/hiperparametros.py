@@ -5,6 +5,10 @@ from types import MappingProxyType
 
 from .evolucion import ConfigEvolucion
 
+# Tope combinado motor + muro en parámetros. El motor por defecto es hoy
+# 13->h->3 (71/88/105 parámetros) y con h=6 (105) ya supera el tope por sí
+# solo; subir el tope a 105 es decisión pendiente de Francisco, así que el
+# tope se deja en 98 y la contabilidad debe contar la red real (M2).
 TOPE_PARAMETROS_COMBINADO = 98
 ANCHOS_OCULTOS = (4, 5, 6)
 CAMPOS_COCHE_ENGINE = (
@@ -50,22 +54,58 @@ REGLAMENTO = MappingProxyType({
 })
 
 
-def parametros_engine(h: int) -> int:
-    """Cuenta pesos y sesgos de una red 13→h→2. h es el ancho oculto positivo."""
+def parametros_engine(h: int, n_salidas: int = 2, n_entradas: int = 13) -> int:
+    """Cuenta pesos y sesgos de una red n_entradas→h→n_salidas.
+
+    h es el ancho oculto positivo y n_salidas es 2 (legacy, velocidad
+    objetivo) o 3 (pedales: dirección, acelerador y freno). Con 13
+    entradas y 2 salidas da 66/82/98 para h=4/5/6; con 3 salidas, la
+    red real por defecto, da 71/88/105. Los defectos (2 salidas, 13
+    entradas) son por compatibilidad con el entrenamiento (heats) y el
+    juego, que trabajan con genomas de 2 salidas y observación v4; quien
+    cuente otra arquitectura debe pasar sus valores reales (m-rev1: con
+    legacy las entradas son 8, no 13).
+    """
     if type(h) is not int or h < 1:
         raise ValueError("El ancho oculto debe ser un entero positivo.")
-    return (13 + 1) * h + (h + 1) * 2
+    if n_salidas not in (2, 3):
+        raise ValueError("n_salidas debe ser 2 o 3.")
+    if type(n_entradas) is not int or n_entradas < 1:
+        raise ValueError("n_entradas debe ser un entero positivo.")
+    return (n_entradas + 1) * h + (h + 1) * n_salidas
 
 
-def presupuesto_pits(h: int) -> int:
-    """Devuelve los parámetros disponibles para el muro con h neuronas ocultas."""
-    return TOPE_PARAMETROS_COMBINADO - parametros_engine(h)
+def presupuesto_pits(h: int, n_salidas: int = 2, n_entradas: int = 13) -> int:
+    """Devuelve los parámetros disponibles para el muro con h neuronas ocultas.
+
+    Puede ser negativo: con la red de 3 salidas y h=6 el motor solo ya
+    suma 105, por encima del tope 98, así que no queda presupuesto.
+    """
+    return TOPE_PARAMETROS_COMBINADO - parametros_engine(h, n_salidas, n_entradas)
 
 
-def validar_tope(n_oculta: int, parametros_pits: int = 0) -> None:
-    """Valida el ancho oculto y el conteo del muro. Devuelve None o lanza ValueError."""
-    if type(parametros_pits) is not int or not 0 <= parametros_pits <= presupuesto_pits(n_oculta):
-        raise ValueError(f"Motor y muro deben sumar como máximo {TOPE_PARAMETROS_COMBINADO} parámetros.")
+def validar_tope(
+    n_oculta: int, parametros_pits: int = 0, n_salidas: int = 2, n_entradas: int = 13
+) -> None:
+    """Valida que motor (n_entradas→n_oculta→n_salidas) y muro sumen el tope.
+
+    Devuelve None o lanza ValueError. Los defectos (2 salidas, 13
+    entradas) corresponden al entrenamiento y al juego; el motor por
+    defecto (3 salidas, 105 parámetros con h=6) supera el tope 98 y no
+    pasa esta validación mientras Francisco no decida subir el tope a 105.
+    El mensaje incluye literalmente "98 parámetros" porque el test del
+    juego test_config_rechaza_ajustes_invalidos lo exige (M-rev1).
+    """
+    motor = parametros_engine(n_oculta, n_salidas, n_entradas)
+    if (
+        type(parametros_pits) is not int
+        or not 0 <= parametros_pits <= presupuesto_pits(n_oculta, n_salidas, n_entradas)
+    ):
+        raise ValueError(
+            f"Motor ({motor}) y muro ({parametros_pits}) suman "
+            f"{motor + parametros_pits} parámetros, por encima del tope "
+            f"de {TOPE_PARAMETROS_COMBINADO} parámetros."
+        )
 
 
 def _campo(defecto, ui, optuna=None, *, opciones=False, fase=None, tipo=None):
@@ -129,6 +169,8 @@ class HiperparametrosEngine:
     def __post_init__(self) -> None:
         """Valida los rangos y las relaciones entre atributos. Devuelve None."""
         _validar(self)
+        # El entrenamiento (heats) fuerza redes de 2 salidas, así que el
+        # tope se valida con n_salidas=2 (defecto).
         validar_tope(self.n_oculta)
         if self.sigma_fin > self.sigma_ini:
             raise ValueError("sigma_fin debe ser menor o igual a sigma_ini.")

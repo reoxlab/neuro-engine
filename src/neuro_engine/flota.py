@@ -175,6 +175,7 @@ PF: dict[str, int] = {
     "D_DEGRADA_FRENO": 38,
     "D_DEGRADA_GIRO": 39,
     "D_DEGRADA_VMAX": 40,
+    "FACTOR_FRENO_MAX": 41,
 }
 
 #: Índices del arreglo de parámetros enteros ``pi`` (ver ``_params_flota``).
@@ -238,6 +239,7 @@ _PF_D_UMBRAL_RETIRO = 37
 _PF_D_DEGRADA_FRENO = 38
 _PF_D_DEGRADA_GIRO = 39
 _PF_D_DEGRADA_VMAX = 40
+_PF_FACTOR_FRENO_MAX = 41
 _PI_STALL_PASOS = 0
 _PI_MAX_PASOS = 1
 _PI_VENTANA = 2
@@ -487,6 +489,7 @@ def _paso_un_auto_jit(
     a_lat_max = pf[_PF_A_LAT_MAX]
     tau_acel = pf[_PF_TAU_ACEL]
     tau_freno = pf[_PF_TAU_FRENO]
+    factor_freno_max = pf[_PF_FACTOR_FRENO_MAX]
     v_giro_ref = pf[_PF_V_GIRO_REF]
     k_arrastre = pf[_PF_K_ARRASTRE]
     factor_viento_lat = pf[_PF_FACTOR_VIENTO_LAT]
@@ -655,10 +658,6 @@ def _paso_un_auto_jit(
     pedales = salida.shape[0] == 3
     if pedales:
         salida_out[i, 2] = salida[2]
-    if reversa == 1:
-        v_target = v_rev + sig * (v_max - v_rev)
-    else:
-        v_target = v_min + sig * (v_max - v_min)
 
     # --- Física (mismo orden que Coches.paso). ---
     v_antes = v[i]
@@ -679,15 +678,26 @@ def _paso_un_auto_jit(
         else:
             ez = math.exp(z2)
             b = ez / (1.0 + ez)
+        # m1: en reversa forzada integrar_pedales ignora u, así que tampoco
+        # se cobra c1 por el acelerador en el consumo de abajo.
+        if reversa == 1 and not sin_combustible and b >= 0.99 and v_antes <= 0.1:
+            u = 0.0
         v_nueva = integrar_pedales(
             v_antes, u, b, dt,
             v_max / (tau_acel * factor_masa),
-            v_max / (tau_freno * factor_masa),
+            # M3: el freno lo da FACTOR_FRENO_MAX * G, no tau_freno.
+            factor_freno_max * g_grav / factor_masa,
             mu_freno_ef * g_grav,
             reversa == 1 and not sin_combustible,
         )
         frenando = False
     else:
+        # m4: v_target solo existe en el camino legacy (antes se calculaba
+        # también con pedales, donde no se usa).
+        if reversa == 1:
+            v_target = v_rev + sig * (v_max - v_rev)
+        else:
+            v_target = v_min + sig * (v_max - v_min)
         if reversa == 1:
             if v_target > 0.0:
                 u = v_target / v_max if v_max > 0.0 else 0.0
@@ -779,8 +789,9 @@ def _paso_un_auto_jit(
     # 2b. Consumo de combustible y desgaste de llantas.
     if pedales:
         mod_v_rel = math.hypot(v_nueva * ux - wx, v_nueva * uy - wy)
-    factor_consumo = 1.0 if pedales else factor_masa
-    df_dt = c0 * factor_consumo + c1 * u * factor_consumo + c2 * (mod_v_rel * mod_v_rel)
+    # M1: c0 y c1 escalan con la masa también con pedales (igual que en
+    # Coches.paso); el 1.0 anterior era un cambio silencioso sin justificar.
+    df_dt = c0 * factor_masa + c1 * u * factor_masa + c2 * (mod_v_rel * mod_v_rel)
     combustible_nuevo = combustible[i] - df_dt * dt
     if combustible_nuevo < 0.0:
         combustible_nuevo = 0.0
@@ -1114,6 +1125,7 @@ def _params_flota(plantilla: "Coches") -> tuple[np.ndarray, np.ndarray, dict]:
     pf[_PF_A_LAT_MAX] = float(plantilla.a_lat_max)
     pf[_PF_TAU_ACEL] = float(plantilla.tau_acel)
     pf[_PF_TAU_FRENO] = float(plantilla.tau_freno)
+    pf[_PF_FACTOR_FRENO_MAX] = float(plantilla.FACTOR_FRENO_MAX)
     pf[_PF_V_GIRO_REF] = float(plantilla.v_giro_ref)
     pf[_PF_K_ARRASTRE] = float(plantilla.k_arrastre)
     pf[_PF_FACTOR_VIENTO_LAT] = float(plantilla.factor_viento_lateral)

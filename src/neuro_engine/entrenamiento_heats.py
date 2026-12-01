@@ -77,7 +77,8 @@ def evaluar_poblacion_heats(
         poblacion = expandir_poblacion_a_v4(poblacion)
     else:
         poblacion = np.asarray(poblacion, dtype=np.float64)
-        if poblacion.ndim != 2 or poblacion.shape[1] != parametros_engine(n_oculta):
+        # Los heats fuerzan redes de 2 salidas: el ancho se cuenta con n_salidas=2.
+        if poblacion.ndim != 2 or poblacion.shape[1] != parametros_engine(n_oculta, 2):
             raise ValueError("Los genomas deben corresponder al ancho oculto del heat.")
     if not len(poblacion) or max_pasos < 1 or not np.isfinite(poblacion).all():
         raise ValueError("Se requiere una población finita y un límite de pasos positivo.")

@@ -32,13 +32,95 @@ class TestCochesPedales(unittest.TestCase):
     """Comprueba la física y la compatibilidad de los pedales separados."""
 
     def test_freno_sin_consumo_de_acelerador(self) -> None:
-        """Comprueba el consumo en kg al frenar con u=0 y devuelve None."""
+        """Comprueba el consumo en kg al frenar con u=0 y devuelve None.
+
+        M1: con u=0 no se cobra c1, pero c0 sí escala con factor_masa
+        (el test anterior fijaba el esperado sin factor_masa y enmascaraba
+        que el consumo con pedales ignoraba la masa).
+        """
         coche = Coches(pits_activo=False, c1=10.0)
         coche.v = 12.0
         combustible = coche.combustible
+        factor_masa = (coche.m_base + combustible) / coche.m_base
         coche.paso((0.0, 0.0, 0.7))
-        esperado = (coche.c0 + coche.c2 * coche.v**2) * coche.DT
+        esperado = (coche.c0 * factor_masa + coche.c2 * coche.v**2) * coche.DT
         self.assertAlmostEqual(combustible - coche.combustible, esperado, places=12)
+
+    def test_consumo_pedales_escala_con_masa(self) -> None:
+        """Comprueba que c1 escala con factor_masa a pleno gas y devuelve None.
+
+        M1: con u=1, el consumo es (c0 + c1) * factor_masa + c2 * v².
+        """
+        coche = Coches(pits_activo=False, c1=10.0, k_arrastre=0.0)
+        coche.v = 0.0
+        combustible = coche.combustible
+        factor_masa = (coche.m_base + combustible) / coche.m_base
+        coche.paso((0.0, 1.0, 0.0))
+        esperado = ((coche.c0 + coche.c1) * factor_masa + coche.c2 * coche.v**2) * coche.DT
+        self.assertAlmostEqual(combustible - coche.combustible, esperado, places=12)
+
+    def test_pedal_modula_deceleracion(self) -> None:
+        """Comprueba que la deceleración crece con b en todo el recorrido.
+
+        M3: con F_freno_max = 1.2 * m_base * G el pedal ya no satura en
+        b~0.14; cada escalón de b frena más que el anterior.
+        """
+        coche = Coches(pits_activo=False, k_arrastre=0.0)
+        perdidas = []
+        for b in (0.2, 0.4, 0.6, 0.8, 1.0):
+            coche.v = 20.0
+            coche.paso((0.0, 0.0, b))
+            perdidas.append(20.0 - coche.v)
+        for anterior, siguiente in zip(perdidas, perdidas[1:]):
+            self.assertLess(anterior, siguiente)
+
+    def test_reversa_forzada_no_cobra_acelerador(self) -> None:
+        """Comprueba que en reversa forzada no se cobra c1 y devuelve None.
+
+        m1: con b=1.0 y v=0, integrar_pedales ignora u; el consumo no
+        debe incluir c1 aunque la red pida u=1.
+        """
+        coche = Coches(pits_activo=False, c1=10.0, k_arrastre=0.0)
+        coche.v = 0.0
+        combustible = coche.combustible
+        factor_masa = (coche.m_base + combustible) / coche.m_base
+        coche.paso((0.0, 1.0, 1.0))
+        self.assertLess(coche.v, 0.0)
+        esperado = (coche.c0 * factor_masa + coche.c2 * coche.v**2) * coche.DT
+        self.assertAlmostEqual(combustible - coche.combustible, esperado, places=12)
+
+    def test_reversa_sin_salto(self) -> None:
+        """Comprueba que engranar reversa no salta la velocidad y devuelve None.
+
+        m2: con 0 < v <= 0.1, la reversa arranca desde v (v - frenada·dt),
+        sin el salto de hasta 0.1 m/s del min(0, v) anterior.
+        """
+        coche = Coches(pits_activo=False, k_arrastre=0.0)
+        coche.v = 0.05
+        coche.paso((0.0, 0.0, 1.0))
+        self.assertAlmostEqual(coche.v, 0.05 - coche.G * coche.DT, places=9)
+
+    def test_muro_v3_con_legacy_usa_entradas_reales(self) -> None:
+        """Comprueba que el tope cuenta las entradas reales y devuelve None.
+
+        m-rev1: con legacy (8 entradas) y h=5 el motor real son 57
+        parámetros (no 82): 57 + 25 del muro = 82 <= 98, así que cabe.
+        """
+        coche = Coches(legacy=True, muro="v3", n_oculta=5)
+        self.assertEqual(coche.n_parametros, 57)
+        self.assertEqual(coche.capas, [8, 5, 2])
+
+    def test_llegada_al_box_frena_a_fondo(self) -> None:
+        """Comprueba que _accion_pits devuelve freno a fondo en el box.
+
+        m3: con pedales, al llegar al box la acción es (steer, 0, 1) para
+        que el auto frene si la parada dura cero pasos.
+        """
+        coche = Coches()
+        coche._pits_recorrido = coche.pit_box_progreso - 0.5
+        _, u, b = coche._accion_pits((0.5, 1.0, 0.0))
+        self.assertEqual(u, 0.0)
+        self.assertEqual(b, 1.0)
 
     def test_freno_parcial_detiene_sin_invertir(self) -> None:
         """Comprueba que b=0.5 detiene el auto con u=0 y devuelve None."""

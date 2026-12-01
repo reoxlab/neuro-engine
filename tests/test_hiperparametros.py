@@ -55,6 +55,7 @@ def test_relaciones_y_serializacion():
 
 def test_tope_combinado():
     """Comprueba los repartos de 98 parámetros y el rechazo de excesos."""
+    # Con 2 salidas (legacy, entrenamiento y juego): 66/82/98.
     for h, motor, muro in ((4, 66, 32), (5, 82, 16), (6, 98, 0)):
         assert parametros_engine(h) == motor
         assert presupuesto_pits(h) == muro
@@ -63,6 +64,20 @@ def test_tope_combinado():
             validar_tope(h, muro + 1)
     with pytest.raises(ValueError, match="98"):
         validar_tope(7)
+    # Con 3 salidas (motor por defecto): 71/88/105; con h=6 el motor solo
+    # ya supera el tope 98 (M2), así que no pasa la validación.
+    for h, motor, muro in ((4, 71, 27), (5, 88, 10), (6, 105, -7)):
+        assert parametros_engine(h, 3) == motor
+        assert presupuesto_pits(h, 3) == muro
+    validar_tope(4, 27, 3)
+    validar_tope(5, 10, 3)
+    with pytest.raises(ValueError, match="98"):
+        validar_tope(6, 0, 3)
+    # Con menos entradas el motor cuesta menos (m-rev1): legacy (8) con
+    # h=6 son 68 parámetros, y con h=5 y muro de 25 caben (57 + 25 = 82).
+    assert parametros_engine(6, 2, 8) == 68
+    assert parametros_engine(6, 3, 11) == 93
+    validar_tope(5, 25, 2, 8)
 
 
 def test_determinismo_dos_generaciones():

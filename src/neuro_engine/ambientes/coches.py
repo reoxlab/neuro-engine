@@ -16,7 +16,7 @@ from ..colisiones import (
 from ..rayos import rayos_sphere_tracing
 from ..hiperparametros import (
     ANCHOS_OCULTOS, COMPUESTOS, ENGINE_DEFECTO, PITS_DEFECTO, HiperparametrosPits,
-    validar_compuesto, validar_plan_compuestos, validar_tope,
+    parametros_engine, validar_compuesto, validar_plan_compuestos,
 )
 from ..muro_v3 import (
     aplicar_decision_muro, construir_arboles, decidir_muro_v3, validar_muro_v3,
@@ -51,13 +51,16 @@ def integrar_pedales(v, u, b, dt, a_motor, a_freno, a_agarre, reversa):
     v es la velocidad inicial en m/s. u y b son fracciones en [0, 1].
     a_motor y a_freno son las aceleraciones máximas en m/s² a masa actual.
     a_agarre limita el freno según adherencia y daño. Con reversa habilitada
-    se engrana marcha atrás al sostener b >= 0.99 a 0.1 m/s o menos.
+    se engrana marcha atrás al sostener b >= 0.99 a 0.1 m/s o menos, y la
+    marcha atrás arranca desde v sin salto (v - frenada·dt).
     Al soltar el freno a fondo, el freno parcial se opone a la marcha atrás.
     El arrastre y los límites de velocidad se aplican después.
     """
     frenada = min(b * a_freno, a_agarre)
     if reversa and b >= 0.99 and v <= 0.1:
-        return min(0.0, v) - frenada * dt
+        # m2: se resta desde v, no desde min(0, v): con 0 < v <= 0.1 el
+        # salto a negativo era de hasta 0.1 m/s y falseaba a_lon_real.
+        return v - frenada * dt
     v_motor = v + u * a_motor * dt
     if v_motor >= 0.0:
         return max(0.0, v_motor - frenada * dt)
@@ -205,10 +208,16 @@ class Coches(Ambiente):
     la velocidad normalizada, el viento en el auto descompuesto en el marco
     del coche (longitudinal y lateral) y el combustible normalizado
     ``F / F_max``, más las distancias a los vecinos delantero y trasero.
-    Son 13 entradas para la red ``13 -> 6 -> 2`` de 98 parámetros.
-    Produce 2 salidas lineales que ``accion_desde_salida`` transforma mediante
+    Son 13 entradas para la red ``13 -> 6 -> 3`` de 105 parámetros por
+    defecto (dirección, acelerador y freno). En modo legacy produce 2
+    salidas lineales que ``accion_desde_salida`` transforma mediante
     ``tanh`` (dirección) y ``sigmoid`` (velocidad objetivo, con reversa hasta
     ``v_rev``).
+
+    Tope (M2): el motor por defecto tiene 105 parámetros, por encima del
+    ``TOPE_PARAMETROS_COMBINADO`` (98); subir el tope a 105 es decisión
+    pendiente de Francisco. El conteo real vive en ``self.n_parametros``
+    y el muro v3 se valida contra ese conteo (con h=4 cabe, con h=5/6 no).
 
     Modos anteriores:
         - v3 (``trafico_en_obs=False``): 11 entradas y 86 parámetros.
@@ -235,8 +244,16 @@ class Coches(Ambiente):
 
     nombre: str = "coches"
     n_entradas: int = 13
-    capas: list[int] = [13, 6, 2]
+    capas: list[int] = [13, 6, 3]
     G: float = 9.81
+    # Frenada con pedales (M3): F_freno_max = FACTOR_FRENO_MAX * m_base * G.
+    # Con 1.2, a fondo el freno da 1.2·G en vacío (~11.77 m/s²), apenas por
+    # encima del agarre en seco (9.81 m/s²): el pedal satura solo cerca de
+    # b≈0.83 en vacío y el recorrido completo modula la deceleración. Con
+    # el valor anterior (tau_freno=0.35 → 50,000 N) saturaba en b≈0.14 y el
+    # 84 % del recorrido daba la misma deceleración máxima. tau_freno sigue
+    # gobernando solo el frenado del camino legacy de 2 salidas.
+    FACTOR_FRENO_MAX: float = 1.2
     # Reversa: velocidad objetivo mínima en m/s (lenta, como un auto real).
     V_REV_DEFECTO: float = -3.0
     # Arrastre aerodinámico: a = -k_arrastre * |v_rel| * (v_rel . u).
@@ -401,7 +418,9 @@ class Coches(Ambiente):
             omega_max: Velocidad angular máxima de giro en rad/s.
             a_lat_max: Aceleración lateral máxima por adherencia en m/s².
             tau_acel: Constante de tiempo de aceleración de primer orden en s.
-            tau_freno: Constante de tiempo de frenado de primer orden en s.
+            tau_freno: Constante de tiempo de frenado de primer orden en s
+                (solo camino legacy de 2 salidas; con pedales el freno lo
+                da FACTOR_FRENO_MAX).
             stall_pasos: Pasos consecutivos sin avance mínimo para declarar
                 estancamiento.
             stall_avance_min: Avance mínimo en metros requerido para reiniciar
@@ -646,12 +665,19 @@ class Coches(Ambiente):
             + (1 if self.combustible_en_obs else 0)
             + (2 if self.trafico_en_obs else 0)
         )
-        (validar_muro_v3 if self.muro == "v3" else validar_tope)(n_oculta)
-        if n_oculta not in ANCHOS_OCULTOS:
-            raise ValueError(f"n_oculta debe pertenecer a {ANCHOS_OCULTOS}.")
         self.n_salidas = (2 if legacy else 3) if n_salidas is None else n_salidas
         if self.n_salidas not in (2, 3):
             raise ValueError("n_salidas debe ser 2 o 3.")
+        # Conteo real de parámetros (M2): con 3 salidas y h=6 son 105, por
+        # encima del tope 98. El motor solo no se rechaza aquí (subir el
+        # tope es decisión pendiente de Francisco); el muro v3 sí se valida
+        # contra el conteo real, así que con h=5/6 ya no cabe. El conteo
+        # usa las entradas reales (m-rev1): legacy son 8, no 13.
+        self.n_parametros = parametros_engine(n_oculta, self.n_salidas, self.n_entradas)
+        if self.muro == "v3":
+            validar_muro_v3(n_oculta, n_salidas=self.n_salidas, n_entradas=self.n_entradas)
+        if n_oculta not in ANCHOS_OCULTOS:
+            raise ValueError(f"n_oculta debe pertenecer a {ANCHOS_OCULTOS}.")
         self.capas = [self.n_entradas, n_oculta, self.n_salidas]
         self._estrategia_pits_inicial = {
             "gas_objetivo_frac": gas_objetivo_frac,
@@ -743,7 +769,13 @@ class Coches(Ambiente):
                 if n_salidas not in (2, 3):
                     raise ValueError("n_salidas debe ser 2 o 3.")
                 self.n_salidas = n_salidas
-            (validar_muro_v3 if self.muro == "v3" else validar_tope)(n_oculta)
+            # Conteo real (M2): igual que en __init__, con las
+            # entradas reales (m-rev1).
+            self.n_parametros = parametros_engine(n_oculta, self.n_salidas, self.n_entradas)
+            if self.muro == "v3":
+                validar_muro_v3(
+                    n_oculta, n_salidas=self.n_salidas, n_entradas=self.n_entradas
+                )
             if n_oculta not in ANCHOS_OCULTOS:
                 raise ValueError(f"n_oculta debe pertenecer a {ANCHOS_OCULTOS}.")
             self.capas = [self.n_entradas, n_oculta, self.n_salidas]
@@ -1133,7 +1165,12 @@ class Coches(Ambiente):
             # (justo antes de la meta): así la sección 5 de paso() cuenta
             # la vuelta cruzada una sola vez al reanudar la marcha.
             self.iniciar_parada()
-            return (steer_pit,) + (0.0,) * (len(accion) - 1)
+            if len(accion) == 3:
+                # m3: con pedales, si la parada dura cero pasos el paso
+                # continúa con esta acción: freno a fondo (u=0, b=1) para
+                # que el auto no quede suelto en el box sin frenar.
+                return (steer_pit, 0.0, 1.0)
+            return (steer_pit, 0.0)
         return accion_pit
 
     # ---- Daño por choques ----
@@ -1493,14 +1530,22 @@ class Coches(Ambiente):
         if pedales:
             u = 0.0 if sin_combustible else min(1.0, max(0.0, accion[1]))
             b = min(1.0, max(0.0, accion[2]))
+            # m1: en reversa forzada integrar_pedales ignora u, así que
+            # tampoco se cobra c1 por el acelerador en el consumo de abajo.
+            if (
+                self.reversa and not self.en_pits and not sin_combustible
+                and b >= 0.99 and v_antes <= 0.1
+            ):
+                u = 0.0
             # La ley anterior daba a = (v_obj - v)/tau. Para motor se
-            # toma v=0 y v_obj=v_max. Para freno se toma v=v_max y v_obj=0.
-            # F_max = m_base * v_max/tau en N. Se divide por la masa
+            # toma v=0 y v_obj=v_max: F_motor_max = m_base * v_max/tau_acel.
+            # Para freno (M3) no manda tau_freno: F_freno_max =
+            # FACTOR_FRENO_MAX * m_base * G. Se divide por la masa
             # instantánea para conservar la respuesta más lenta con carga.
             self.v = integrar_pedales(
                 v_antes, u, b, self.DT,
                 self.v_max / (self.tau_acel * factor_masa),
-                self.v_max / (self.tau_freno * factor_masa),
+                self.FACTOR_FRENO_MAX * self.G / factor_masa,
                 mu_freno_ef * self.G,
                 self.reversa and not self.en_pits and not sin_combustible,
             )
@@ -1622,10 +1667,12 @@ class Coches(Ambiente):
             mod_v_rel = math.hypot(
                 self.v * ux - float(viento[0]), self.v * uy - float(viento[1])
             )
-        factor_consumo = 1.0 if pedales else factor_masa
+        # M1: c0 y c1 escalan con la masa también con pedales (como en
+        # legacy, en tau y en el desgaste); el 1.0 anterior era un cambio
+        # silencioso de física sin justificar.
         df_dt = (
-            self.c0 * factor_consumo
-            + self.c1 * u * factor_consumo
+            self.c0 * factor_masa
+            + self.c1 * u * factor_masa
             + self.c2 * (mod_v_rel * mod_v_rel)
         )
         self.combustible = max(0.0, self.combustible - df_dt * self.DT)

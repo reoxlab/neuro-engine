@@ -1,9 +1,10 @@
 """Muro 13→5 con cinco árboles y un costo de 25 nodos.
 
 Cada decisión u hoja cuesta una unidad. El tope combinado es 98:
-para h=4, 5 y 6, el motor cuesta 66, 82 y 98, y presupuesto_pits
-deja 32, 16 y 0 unidades, respectivamente. Se despliega con h=4
-(91 unidades); la escudería v5 con h=6 conserva el muro v1.
+con el motor por defecto (3 salidas) el motor cuesta 71, 88 y 105
+para h=4, 5 y 6, y presupuesto_pits deja 27, 10 y -7 unidades,
+respectivamente. Se despliega con h=4 (96 unidades); la escudería v5
+con h=6 conserva el muro v1.
 """
 
 from collections.abc import Mapping
@@ -179,12 +180,21 @@ def costo_muro_v3(arboles: Mapping | None = None) -> int:
     return sum(contar_nodos(arbol) for arbol in arboles.values())
 
 
-def validar_muro_v3(n_oculta: int, arboles: Mapping | None = None) -> None:
+def validar_muro_v3(
+    n_oculta: int,
+    arboles: Mapping | None = None,
+    n_salidas: int = 3,
+    n_entradas: int = 13,
+) -> None:
     """Comprueba el tope para n_oculta y arboles, por defecto los de v3.
 
-    Devuelve None si cabe y propaga ValueError si se excede el presupuesto.
+    n_salidas y n_entradas son las del motor al que se acopla el muro
+    (3 salidas y 13 entradas por defecto, el motor actual). Devuelve
+    None si cabe y propaga ValueError si se excede el presupuesto.
     """
-    validar_tope(n_oculta, costo_muro_v3(arboles))
+    validar_tope(
+        n_oculta, costo_muro_v3(arboles), n_salidas=n_salidas, n_entradas=n_entradas
+    )
 
 
 def aplicar_decision_muro(coche: "Coches", decision: dict) -> None:
