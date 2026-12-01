@@ -1,0 +1,188 @@
+"""Configuración compartida del motor, el muro y las sesiones."""
+
+from dataclasses import asdict, dataclass, field, fields
+from types import MappingProxyType
+
+from .evolucion import ConfigEvolucion
+
+TOPE_PARAMETROS_COMBINADO = 98
+ANCHOS_OCULTOS = (4, 5, 6)
+CAMPOS_COCHE_ENGINE = (
+    "n_oculta", "stall_pasos", "stall_avance_min", "bonus_vuelta",
+    "coef_a", "coef_b", "coef_c", "coef_d",
+)
+
+# Catálogo del reglamento. Los valores físicos siguen en sus módulos de origen.
+REGLAMENTO = MappingProxyType({
+    nombre: MappingProxyType({"es_reglamento": True})
+    for nombre in (
+        "pit_v_max", "pit_caudal", "pit_tiempo_llantas", "pit_long_entrada",
+        "pit_long_salida", "pit_semiancho", "pit_separacion", "d_umbral_retiro",
+        "k_dano", "k_fuga", "k_rep", "DANO_DEGRADA_FRENO", "DANO_DEGRADA_GIRO",
+        "DANO_DEGRADA_VMAX", "DT", "LARGO_AUTO", "ANCHO_AUTO", "v_max", "v_min",
+        "omega_max", "a_lat_max", "tau_acel", "tau_freno", "M_BASE", "C0", "C1",
+        "C2", "k_rodadura", "k_desgaste", "k_comp", "mu_compuesto", "F_max",
+        "AUTOS_POR_HEAT", "CLASIFICACION_MIN_VUELTAS", "VUELTAS_CORTO",
+        "GRACIA_TRAS_PRIMERO_PASOS", "semillas_oficiales",
+    )
+})
+
+
+def parametros_engine(h: int) -> int:
+    """Cuenta pesos y sesgos de una red 13→h→2. h es el ancho oculto positivo."""
+    if type(h) is not int or h < 1:
+        raise ValueError("El ancho oculto debe ser un entero positivo.")
+    return (13 + 1) * h + (h + 1) * 2
+
+
+def presupuesto_pits(h: int) -> int:
+    """Devuelve los parámetros disponibles para el muro con h neuronas ocultas."""
+    return TOPE_PARAMETROS_COMBINADO - parametros_engine(h)
+
+
+def validar_tope(n_oculta: int, parametros_pits: int = 0) -> None:
+    """Valida el ancho oculto y el conteo del muro. Devuelve None o lanza ValueError."""
+    if type(parametros_pits) is not int or not 0 <= parametros_pits <= presupuesto_pits(n_oculta):
+        raise ValueError(f"Motor y muro deben sumar como máximo {TOPE_PARAMETROS_COMBINADO} parámetros.")
+
+
+def _campo(defecto, ui, optuna=None, *, opciones=False, fase=None):
+    """Devuelve un campo con defecto, rango de UI y dominio de búsqueda por fase.
+
+    Opciones distingue categorías de intervalos cerrados. Sin dominio Optuna
+    el campo se mantiene fijo durante el estudio.
+    """
+    return field(default=defecto, metadata={
+        "ui": ui, "optuna": optuna, "opciones": opciones, "fase": fase,
+    })
+
+
+def _validar(config) -> None:
+    """Valida los campos de config por tipo y dominio. Devuelve None si son válidos."""
+    for campo in fields(config):
+        valor = getattr(config, campo.name)
+        dominio = campo.metadata.get("ui")
+        tipo = type(campo.default)
+        if dominio is None:
+            continue
+        if valor is None and campo.default is None:
+            continue
+        if campo.metadata["opciones"]:
+            valido = type(valor) is tipo and valor in dominio
+        else:
+            tipos = (int, float) if tipo is float else (int,)
+            valido = type(valor) in tipos and dominio[0] <= valor <= dominio[1]
+        if not valido:
+            raise ValueError(f"{campo.name} fuera de dominio {dominio}: {valor!r}.")
+
+
+@dataclass(frozen=True)
+class HiperparametrosEngine:
+    """Ajustes evolutivos, arquitectura, aptitud y estancamiento."""
+
+    tam_poblacion: int = _campo(200, (8, 200), (50, 200), fase=1)
+    p_mut: float = _campo(0.35, (0.05, 1.0), (0.10, 0.60), fase=1)
+    sigma_ini: float = _campo(0.25, (0.05, 1.0), (0.10, 0.50), fase=1)
+    sigma_fin: float = _campo(0.05, (0.01, 0.50), (0.01, 0.15), fase=1)
+    decaimiento: str = _campo("lineal", ("lineal", "exponencial"),
+                             ("lineal", "exponencial"), opciones=True, fase=1)
+    torneo_k: int = _campo(4, (1, 20), (2, 8), fase=1)
+    n_elites: int = _campo(4, (0, 20), (0, 8), fase=1)
+    n_exploradores: int = _campo(2, (0, 20), (0, 6), fase=1)
+    sigma_explorador: float = _campo(0.5, (0.05, 2.0), (0.20, 1.00), fase=1)
+    escala_ini: float = _campo(0.7, (0.1, 2.0), (0.30, 1.00), fase=1)
+    n_oculta: int = _campo(6, ANCHOS_OCULTOS, ANCHOS_OCULTOS, opciones=True, fase=1)
+    coef_a: float = _campo(1.0, (0.5, 2.0))
+    coef_b: float = _campo(25.0, (0, 100), (0.0, 50.0), fase=2)
+    coef_c: float = _campo(0.0, (0, 1000), (0.0, 500.0), fase=2)
+    coef_d: float = _campo(50.0, (0, 200), (0.0, 150.0), fase=2)
+    bonus_vuelta: float = _campo(500.0, (0, 2000), (0.0, 1000.0), fase=2)
+    stall_pasos: int = _campo(180, (60, 600), (60, 600), fase=1)
+    stall_avance_min: float = _campo(1.0, (0.5, 3.0), (0.5, 3.0), fase=1)
+
+    def __post_init__(self) -> None:
+        """Valida los rangos y las relaciones entre atributos. Devuelve None."""
+        _validar(self)
+        validar_tope(self.n_oculta)
+        if self.sigma_fin > self.sigma_ini:
+            raise ValueError("sigma_fin debe ser menor o igual a sigma_ini.")
+        if self.n_elites + self.n_exploradores >= self.tam_poblacion:
+            raise ValueError("Élites y exploradores deben dejar espacio para descendientes.")
+
+
+@dataclass(frozen=True)
+class HiperparametrosPits:
+    """Estrategia del muro por reglas, con combustible en kg y distancias en m."""
+
+    pit_umbral_desgaste: float = _campo(0.6, (0.1, 0.95), (0.30, 0.90), fase=2)
+    pit_consumo_vuelta: float = _campo(25.0, (5, 60), (15.0, 35.0), fase=2)
+    pit_margen_combustible: float = _campo(5.0, (0, 30), (0.0, 15.0), fase=2)
+    d_umbral_parada: float = _campo(0.7, (0.3, 0.95), (0.50, 0.90), fase=2)
+    pit_ventana_decision: float = _campo(80.0, (10, 200), (20.0, 150.0), fase=2)
+    gas_objetivo_frac: float = _campo(1.0, (0.5, 1.0), (0.5, 1.0), fase=2)
+    cambio_ruedas: bool = _campo(True, (True, False), (True, False), opciones=True, fase=2)
+    reparar_en_parada: bool = _campo(True, (True, False), (True, False), opciones=True, fase=2)
+
+    def __post_init__(self) -> None:
+        """Valida los umbrales y las opciones del muro. Devuelve None."""
+        _validar(self)
+
+
+@dataclass(frozen=True)
+class HiperparametrosSesion:
+    """Pista, duración y semilla. None en max_pasos deja elegir al ambiente."""
+
+    pista: str = "monaco"
+    generaciones: int = _campo(27, (1, 200))
+    semilla: int = _campo(42, (0, 999999))
+    tam_heat: int = _campo(20, (1, 20), (5, 20), fase=2)
+    max_pasos: int | None = _campo(None, (60, 20000), (3000, 12000), fase=2)
+
+    def __post_init__(self) -> None:
+        """Valida la sesión y el identificador de pista. Devuelve None."""
+        _validar(self)
+        if not isinstance(self.pista, str) or not self.pista.strip():
+            raise ValueError("Se requiere un identificador de pista.")
+
+
+@dataclass(frozen=True)
+class Hiperparametros:
+    """Configuración completa de una sesión de entrenamiento."""
+
+    engine: HiperparametrosEngine = field(default_factory=HiperparametrosEngine)
+    pits: HiperparametrosPits = field(default_factory=HiperparametrosPits)
+    sesion: HiperparametrosSesion = field(default_factory=HiperparametrosSesion)
+
+    def a_config_evolucion(self) -> ConfigEvolucion:
+        """Devuelve los ajustes del algoritmo genético en su formato de ejecución."""
+        return ConfigEvolucion(**{
+            campo.name: getattr(self.engine, campo.name) for campo in fields(ConfigEvolucion)
+        })
+
+    def a_kwargs_coches(self) -> dict:
+        """Devuelve la arquitectura, aptitud, estancamiento y estrategia para Coches."""
+        return {
+            **asdict(self.pits),
+            **{nombre: getattr(self.engine, nombre) for nombre in CAMPOS_COCHE_ENGINE},
+        }
+
+    def a_dict(self) -> dict:
+        """Devuelve las tres secciones en un diccionario serializable como JSON."""
+        return asdict(self)
+
+    @classmethod
+    def desde_dict(cls, d: dict) -> "Hiperparametros":
+        """Construye y valida la configuración desde d. Completa campos omitidos."""
+        secciones = {"engine": HiperparametrosEngine, "pits": HiperparametrosPits,
+                     "sesion": HiperparametrosSesion}
+        if not isinstance(d, dict) or d.keys() - secciones.keys():
+            raise ValueError("Se esperaban las secciones engine, pits y sesion.")
+        try:
+            return cls(**{nombre: tipo(**d.get(nombre, {})) for nombre, tipo in secciones.items()})
+        except TypeError as exc:
+            raise ValueError(f"Campos de hiperparámetros inválidos: {exc}") from exc
+
+
+ENGINE_DEFECTO = HiperparametrosEngine()
+PITS_DEFECTO = HiperparametrosPits()
+SESION_DEFECTO = HiperparametrosSesion()

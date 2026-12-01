@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "neuro-engine"
+version = "0.1.0"
+description = "Motor compartido de neuroevolución (Python + Numba) para la serie de Reox Lab"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Francisco Peña Gallardo" }]
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=2.0",
+    "numba>=0.60",
+]
+
+[project.optional-dependencies]
+estudio = ["optuna>=5.1,<6"]
+
+[project.scripts]
+neuro-entrenar = "neuro_engine.entrenar:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

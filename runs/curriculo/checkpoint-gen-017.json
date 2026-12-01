@@ -1,0 +1,46 @@
+{
+  "ambiente": "coches",
+  "observacion_version": 4,
+  "fase": 3,
+  "etapa": "C",
+  "inicio_etapa": 12,
+  "fin_etapa": 18,
+  "semilla": 42,
+  "colisiones": true,
+  "tam_heat": 20,
+  "n_evaluaciones": 3,
+  "mejor_etapa": 7142.2840787945,
+  "estadisticas": {
+    "generacion": 16,
+    "max": 6964.33526877699,
+    "media": 2673.781726136635,
+    "mediana": 2506.214330012458,
+    "min": -486.42838531479816,
+    "desviacion": 1770.1398708529289,
+    "supervivientes": 168
+  },
+  "generacion": 17,
+  "config_evolucion": {
+    "tam_poblacion": 200,
+    "n_elites": 4,
+    "torneo_k": 4,
+    "p_mut": 0.35,
+    "sigma_ini": 0.25,
+    "sigma_fin": 0.05,
+    "decaimiento": "lineal",
+    "n_exploradores": 2,
+    "sigma_explorador": 0.5,
+    "escala_ini": 0.7
+  },
+  "total_generaciones": 18,
+  "max_pasos": 18000,
+  "rng_state": {
+    "bit_generator": "PCG64",
+    "state": {
+      "state": 45415184638407015363260641857516740195,
+      "inc": 332724090758049132448979897138935081983
+    },
+    "has_uint32": 0,
+    "uinteger": 671034554
+  }
+}
