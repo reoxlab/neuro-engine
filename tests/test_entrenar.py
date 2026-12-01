@@ -11,6 +11,7 @@ import numpy as np
 from neuro_engine import entrenar as mod_entrenar
 from neuro_engine.ambientes.coches import Coches
 from neuro_engine.entrenar import main, resolver_pista
+from neuro_engine.evolucion import ConfigEvolucion, cargar_checkpoint, guardar_checkpoint
 from neuro_engine.pista import Pista, pista_por_defecto
 
 
@@ -182,3 +183,137 @@ class TestCliPista(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestEntrenarHeatsTresSalidas(unittest.TestCase):
+    """Heats con tres salidas desde entrenar() y pin del legacy."""
+
+    def test_heats_tres_salidas(self) -> None:
+        """Con tam_heat y n_salidas=3 el mejor genoma tiene 105 parámetros."""
+        ambiente = Coches()
+        resultado = mod_entrenar.entrenar(
+            ambiente, ConfigEvolucion(tam_poblacion=20), generaciones=1, semilla=42,
+            max_pasos=12, tam_heat=4, n_salidas=3, verbose=False,
+        )
+        self.assertEqual(len(resultado["mejor_genoma"]), 105)
+        self.assertEqual(len(resultado["historial"]), 1)
+
+    def test_heats_dos_salidas_sin_cambios(self) -> None:
+        """Sin n_salidas, los heats dan bit a bit lo mismo que antes de m6."""
+        ambiente = Coches()
+        resultado = mod_entrenar.entrenar(
+            ambiente, ConfigEvolucion(tam_poblacion=20), generaciones=1, semilla=42,
+            max_pasos=12, tam_heat=4, verbose=False,
+        )
+        self.assertEqual(resultado["historial"][0]["max"], 75.69137476012855)
+        self.assertEqual(len(resultado["mejor_genoma"]), 98)
+
+    def test_heats_tres_salidas_adapta_poblacion_98(self) -> None:
+        """Con 3 salidas, una población inicial de 98 se adapta a 105."""
+        ambiente = Coches()
+        poblacion = np.random.default_rng(5).normal(0, 0.1, (20, 98))
+        resultado = mod_entrenar.entrenar(
+            ambiente, ConfigEvolucion(tam_poblacion=20), generaciones=1, semilla=42,
+            max_pasos=12, tam_heat=4, n_salidas=3, verbose=False,
+            poblacion_inicial=poblacion,
+        )
+        self.assertEqual(len(resultado["mejor_genoma"]), 105)
+
+    def test_n_salidas_sin_tam_heat_rechaza(self) -> None:
+        """n_salidas sin tam_heat es un error de uso."""
+        with self.assertRaises(ValueError):
+            mod_entrenar.entrenar(
+                Coches(), ConfigEvolucion(tam_poblacion=20), generaciones=1,
+                semilla=42, max_pasos=12, n_salidas=3, verbose=False,
+            )
+
+
+class TestCliHeatsNSalidas(unittest.TestCase):
+    """CLI de heats con --n-salidas: 3 salidas, resume y pre-m6."""
+
+    def test_cli_tam_heat_n_salidas_tres_y_resume(self) -> None:
+        """--tam-heat --n-salidas 3 entrena en 105 y el resume conserva 3.
+
+        Hallazgo 1 de Hydrogen: el CLI de entrenar.py no tenía cobertura
+        para --n-salidas (la función sí la tenía).
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            salida = Path(tmp) / "run"
+            base = [
+                "--ambiente", "coches",
+                "--poblacion", "20",
+                "--semilla", "42",
+                "--max-pasos", "12",
+                "--tam-heat", "4",
+                "--n-salidas", "3",
+                "--sin-precalentar",
+                "--salida", str(salida),
+            ]
+            rc = main(base + ["--generaciones", "1", "--checkpoint-cada", "1"])
+            self.assertEqual(rc, 0)
+            log = json.loads((salida / "log.json").read_text(encoding="utf-8"))
+            self.assertEqual(log["meta"]["n_parametros"], 105)
+            self.assertEqual(log["meta"]["capas"], [13, 6, 3])
+            self.assertEqual(len(log["mejor_genoma"]), 105)
+            _, _, _, meta = cargar_checkpoint(salida / "checkpoint-gen-001")
+            self.assertEqual(meta["n_salidas"], 3)
+            self.assertEqual(meta["tam_heat"], 4)
+            # Reanudar pidiendo 2 salidas conserva 3 con aviso; corre 1 gen más.
+            rc = main([
+                "--ambiente", "coches",
+                "--poblacion", "20",
+                "--semilla", "42",
+                "--max-pasos", "12",
+                "--tam-heat", "4",
+                "--n-salidas", "2",
+                "--sin-precalentar",
+                "--salida", str(salida),
+                "--generaciones", "2",
+                "--resume", str(salida / "checkpoint-gen-001"),
+            ])
+            self.assertEqual(rc, 0)
+            log = json.loads((salida / "log.json").read_text(encoding="utf-8"))
+            self.assertEqual(log["meta"]["n_parametros"], 105)
+            self.assertEqual(len(log["historial"]), 1)
+            self.assertEqual(log["historial"][0]["generacion"], 1)
+
+    def test_cli_n_salidas_sin_tam_heat_rechaza(self) -> None:
+        """--n-salidas sin --tam-heat aborta con error (código 2)."""
+        with self.assertRaises(SystemExit) as ctx:
+            main(["--ambiente", "coches", "--n-salidas", "3"])
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_resume_checkpoint_pre_m6_conserva_dos_salidas(self) -> None:
+        """Un checkpoint de heats anterior a m6 (sin n_salidas) sigue en 2.
+
+        Hallazgo 2 de Hydrogen: al reanudar con --n-salidas 3, el valor
+        guardado implícito es 2 y se conserva con aviso; la población no
+        se adapta a 105 en mitad de la corrida.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            salida = Path(tmp) / "run"
+            salida.mkdir(parents=True)
+            poblacion = np.random.default_rng(5).normal(0, 0.1, (20, 98))
+            guardar_checkpoint(
+                salida / "checkpoint-gen-001", poblacion, 1,
+                np.random.default_rng(7),
+                meta={"ambiente": "coches", "semilla": 42, "tam_heat": 4},
+                config=ConfigEvolucion(tam_poblacion=20),
+                total_generaciones=2, max_pasos=12,
+            )
+            rc = main([
+                "--ambiente", "coches",
+                "--poblacion", "20",
+                "--semilla", "42",
+                "--max-pasos", "12",
+                "--tam-heat", "4",
+                "--n-salidas", "3",
+                "--sin-precalentar",
+                "--salida", str(salida),
+                "--generaciones", "2",
+                "--resume", str(salida / "checkpoint-gen-001"),
+            ])
+            self.assertEqual(rc, 0)
+            log = json.loads((salida / "log.json").read_text(encoding="utf-8"))
+            self.assertEqual(log["meta"]["n_parametros"], 98)
+            self.assertEqual(log["meta"]["capas"], [13, 6, 2])

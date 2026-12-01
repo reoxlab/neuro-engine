@@ -121,6 +121,31 @@ def expandir_poblacion_a_v4(poblacion) -> np.ndarray:
     return resultado
 
 
+def expandir_poblacion_a_v5(poblacion) -> np.ndarray:
+    """Devuelve una matriz v5 (105) con cada fila de la población adaptada.
+
+    Acepta poblaciones v1 (68), v2 (80), v3 (86), v4 (98) o v5 (105). Las
+    filas v1-v3 pasan primero por la expansión a v4 y luego añaden el freno
+    con pesos cero y sesgo −6, como ``expandir_genoma_a_v5``; una población
+    v5 se devuelve tal cual. Devuelve una matriz ``(N, 105)``.
+    """
+    poblacion = np.asarray(poblacion, dtype=np.float64)
+    if poblacion.ndim != 2 or poblacion.shape[1] not in (
+        N_PARAMETROS_V1, N_PARAMETROS_V2, N_PARAMETROS_V3,
+        N_PARAMETROS_V4, N_PARAMETROS_V5,
+    ):
+        raise ValueError(f"Forma de población incompatible con v5: {poblacion.shape}.")
+    if poblacion.shape[1] == N_PARAMETROS_V5:
+        return poblacion
+    resultado = np.empty((len(poblacion), N_PARAMETROS_V5), dtype=np.float64)
+    for indice, genoma in enumerate(poblacion):
+        if genoma.shape[0] == N_PARAMETROS_V4:
+            resultado[indice] = expandir_genoma_a_v5(genoma)
+        else:
+            resultado[indice] = expandir_genoma_a_v5(expandir_genoma_a_v4(genoma))
+    return resultado
+
+
 def expandir_genoma_legacy(genoma):
     """Expande un genoma v1 (68) a v2 (80) para seguir usandolo con viento.
 

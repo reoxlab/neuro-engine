@@ -145,7 +145,10 @@ def exportar_escuderia(checkpoint: Path, salida: Path, *, metodo: str = "v5") ->
     un [6, 6, 0] sin reejecutar la sonda. En `escuderia.json` se guarda
     además `tam_heat` y una nota que aclara qué es `mejor_aptitud` en
     v6: la aptitud media del 1.º por vueltas medias en 3 heats de 18000
-    pasos, no comparable con la de v5 (un heat de 6000 pasos).
+    pasos, no comparable con la de v5 (un heat de 6000 pasos). La sonda
+    guarda su avance parcial junto a la salida
+    (`<salida>.sonda-checkpoint.npz`): si la exportación muere a mitad
+    de la sonda, repetir el comando retoma desde la repetición siguiente.
     """
     poblacion, generacion, _, meta = cargar_checkpoint(checkpoint)
     if (meta.get("fase") != 3 or meta.get("etapa") != "C"
@@ -166,7 +169,11 @@ def exportar_escuderia(checkpoint: Path, salida: Path, *, metodo: str = "v5") ->
         extras = {}
         meta_sonda = {}
     elif metodo == "v6":
-        resultado = sondear_seleccion(poblacion)
+        # El checkpoint parcial vive junto a la salida: si la exportación
+        # muere a mitad de la sonda (~21 min), repetir el comando retoma
+        # desde la repetición siguiente en vez de empezar de cero.
+        checkpoint_sonda = salida.parent / (salida.name + ".sonda-checkpoint.npz")
+        resultado = sondear_seleccion(poblacion, checkpoint=checkpoint_sonda)
         orden = resultado.orden[:100]
         aptitudes_exportadas = resultado.aptitud_media[orden]
         extras = {

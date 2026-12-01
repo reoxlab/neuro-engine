@@ -164,13 +164,20 @@ def test_exportacion_v6_usa_la_sonda_y_guarda_sus_medias(tmp_path, monkeypatch):
         es_finalista=np.ones(len(poblacion), dtype=bool),
         orden=orden, semillas=[[42, 999, 0], [42, 999, 1], [42, 999, 2]],
     )
-    monkeypatch.setattr(
-        entrenamiento_curriculo, "sondear_seleccion", lambda pob: falso)
+    capturado = {}
+
+    def sonda_falsa(pob, **kwargs):
+        """Devuelve el resultado fabricado y guarda los kwargs recibidos."""
+        capturado.update(kwargs)
+        return falso
+
+    monkeypatch.setattr(entrenamiento_curriculo, "sondear_seleccion", sonda_falsa)
     checkpoint = tmp_path / "checkpoint-gen-018"
     guardar_checkpoint(checkpoint, poblacion, 18, rng,
                        meta={"fase": 3, "etapa": "C", "fin_etapa": 18})
     salida = tmp_path / "ReoxLab-v6"
     assert exportar_escuderia(checkpoint, salida, metodo="v6") == salida
+    assert capturado["checkpoint"] == tmp_path / "ReoxLab-v6.sonda-checkpoint.npz"
     with np.load(salida / "genomas.npz") as datos:
         assert set(datos.files) == {
             "genomas", "aptitudes", "vueltas_medias",
@@ -378,9 +385,15 @@ def test_exportacion_v6_extremo_a_extremo_con_sonda_real(tmp_path, monkeypatch):
     assert len(poblacion) == 100
     capturado = {}
 
-    def sonda_real_corta(poblacion_sondeada):
-        """Llama a la sonda real con heats cortos y guarda su resultado."""
-        capturado["resultado"] = sondear_real(poblacion_sondeada, max_pasos=600)
+    def sonda_real_corta(poblacion_sondeada, **kwargs):
+        """Llama a la sonda real con heats cortos y guarda su resultado.
+
+        Reenvía el checkpoint que pasa exportar_escuderia para que el
+        test ejercite el guardado parcial real de la exportación.
+        """
+        capturado["resultado"] = sondear_real(
+            poblacion_sondeada, max_pasos=600,
+            checkpoint=kwargs.get("checkpoint"))
         return capturado["resultado"]
 
     monkeypatch.setattr(entrenamiento_curriculo, "sondear_seleccion", sonda_real_corta)
@@ -390,6 +403,10 @@ def test_exportacion_v6_extremo_a_extremo_con_sonda_real(tmp_path, monkeypatch):
                        meta={"fase": 3, "etapa": "C", "fin_etapa": 18})
     salida = tmp_path / "ReoxLab-v6"
     assert exportar_escuderia(checkpoint, salida, metodo="v6") == salida
+    checkpoint_sonda = tmp_path / "ReoxLab-v6.sonda-checkpoint.npz"
+    assert checkpoint_sonda.is_file()
+    with np.load(checkpoint_sonda) as datos:
+        assert int(datos["repeticiones_completadas"]) == 3
     resultado = capturado["resultado"]
     orden = resultado.orden[:100]
     with np.load(salida / "genomas.npz") as datos:
@@ -443,3 +460,255 @@ def test_sonda_defecto_10_genomas_sin_mock():
     assert not resultado.es_finalista[pos16]
     np.testing.assert_array_equal(
         resultado.es_finalista, resultado.vueltas_minimas >= 1)
+
+
+def test_sondear_pasa_pits_y_sesion_por_defecto(monkeypatch):
+    """Un Hiperparametros completo aporta pits y sesión; lo explícito manda."""
+    from neuro_engine.hiperparametros import (
+        Hiperparametros, HiperparametrosEngine, HiperparametrosPits,
+        HiperparametrosSesion,
+    )
+
+    capturadas = []
+
+    def evaluar_falso(poblacion, *, semilla_generacion, colisiones, max_pasos,
+                      tam_heat, vueltas, adelantamientos, choques, **ajustes):
+        """Captura los kwargs del evaluador y devuelve aptitudes nulas."""
+        capturadas.append(dict(
+            ajustes, max_pasos=max_pasos, tam_heat=tam_heat,
+            semilla=list(semilla_generacion.entropy)))
+        vueltas[:] = 0
+        adelantamientos[:] = 0
+        choques[:] = 0
+        return np.zeros(len(poblacion))
+
+    monkeypatch.setattr(sonda_seleccion, "evaluar_poblacion_heats", evaluar_falso)
+    config = Hiperparametros(
+        pits=HiperparametrosPits(
+            pit_umbral_desgaste=0.8, compuesto_inicial="blando",
+            pit_caudal=60.0, plan_compuestos=("blando", "medio")),
+        sesion=HiperparametrosSesion(tam_heat=5, max_pasos=60))
+    resultado = sondear_seleccion(
+        np.zeros((3, 98)), n_heats=2, hiperparametros=config, verbose=False)
+    assert len(capturadas) == 2
+    for llamada in capturadas:
+        assert llamada["max_pasos"] == 60
+        assert llamada["tam_heat"] == 5
+        assert llamada["clave_clima"] == "monaco"
+        assert llamada["pista"].clave_pista == "monaco"
+        assert llamada["pits"]["pit_umbral_desgaste"] == 0.8
+        assert llamada["pits"]["compuesto_inicial"] == "blando"
+        assert llamada["pits"]["pit_caudal"] == 60.0
+        assert llamada["pits"]["plan_compuestos"] == ("blando", "medio")
+    assert resultado.orden.tolist() == [0, 1, 2]
+    # Lo explícito sobrescribe los defectos de la sesión y de pits.
+    capturadas.clear()
+    sondear_seleccion(
+        np.zeros((3, 98)), n_heats=1, max_pasos=24, tam_heat=7,
+        hiperparametros=config, pits={"pit_caudal": 33.0}, verbose=False)
+    assert len(capturadas) == 1
+    assert capturadas[0]["max_pasos"] == 24
+    assert capturadas[0]["tam_heat"] == 7
+    assert capturadas[0]["pits"] == {"pit_caudal": 33.0}
+    # Solo motor: sin pits ni sesión que aportar.
+    capturadas.clear()
+    sondear_seleccion(
+        np.zeros((3, 98)), n_heats=1, max_pasos=12, tam_heat=5,
+        hiperparametros=HiperparametrosEngine(), verbose=False)
+    assert "pits" not in capturadas[0]
+    assert "clave_clima" not in capturadas[0]
+    # Sesion con pista "defecto" y sin max_pasos: la clave de clima es la
+    # canónica de Mónaco y los pasos caen al valor v6 (18000).
+    capturadas.clear()
+    sondear_seleccion(
+        np.zeros((3, 98)), n_heats=1,
+        hiperparametros=Hiperparametros(
+            sesion=HiperparametrosSesion(pista="defecto")),
+        verbose=False)
+    assert len(capturadas) == 1
+    assert capturadas[0]["max_pasos"] == 18000
+    assert capturadas[0]["tam_heat"] == 20
+    assert capturadas[0]["clave_clima"] == "monaco"
+    assert capturadas[0]["pista"].clave_pista == "monaco"
+
+
+def test_sondear_rechaza_pista_desconocida():
+    """Una sesion.pista que no corresponde a ninguna pista falla antes de evaluar."""
+    from neuro_engine.hiperparametros import Hiperparametros, HiperparametrosSesion
+
+    config = Hiperparametros(sesion=HiperparametrosSesion(pista="no-existe"))
+    with pytest.raises(ValueError, match="Pista no reconocida"):
+        sondear_seleccion(np.zeros((2, 98)), n_heats=1, max_pasos=12, tam_heat=5,
+                          hiperparametros=config, verbose=False)
+
+
+def test_sondear_con_hiperparametros_por_defecto_no_cambia_numeros():
+    """Pasar un Hiperparametros con todo por defecto da los mismos números que None.
+
+    Los defectos de pits y de sesión que la sonda aporta al evaluador deben
+    coincidir con los que el evaluador ya usaba sin ellos; si no, la
+    exportación v6 cambiaría al pasar la configuración completa.
+    """
+    from neuro_engine.hiperparametros import Hiperparametros
+
+    rng = np.random.default_rng(7)
+    poblacion = inicializar_poblacion(rng, 10, 98)
+    args = dict(n_heats=2, max_pasos=12, tam_heat=5, verbose=False)
+    a = sondear_seleccion(poblacion, **args)
+    b = sondear_seleccion(poblacion, hiperparametros=Hiperparametros(), **args)
+    for campo in ("aptitudes", "vueltas", "adelantamientos", "choques"):
+        assert getattr(a, campo).tobytes() == getattr(b, campo).tobytes()
+    assert a.orden.tolist() == b.orden.tolist()
+
+
+def test_checkpoint_se_escribe_y_reanudar_no_reevalua(tmp_path, monkeypatch):
+    """El checkpoint guarda el avance y reanudar no vuelve a evaluar nada."""
+    from neuro_engine.sonda_seleccion import sondear_seleccion as sondear_real
+
+    rng = np.random.default_rng(7)
+    poblacion = inicializar_poblacion(rng, 10, 98)
+    ruta = tmp_path / "sonda-checkpoint.npz"
+    llamadas = {"n": 0}
+    real = sonda_seleccion.evaluar_poblacion_heats
+
+    def evaluar_contado(*args, **kwargs):
+        """Cuenta las llamadas y delega en el evaluador real."""
+        llamadas["n"] += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(sonda_seleccion, "evaluar_poblacion_heats", evaluar_contado)
+    args = dict(n_heats=2, max_pasos=12, tam_heat=5, checkpoint=ruta, verbose=False)
+    a = sondear_real(poblacion, **args)
+    assert llamadas["n"] == 2
+    assert ruta.is_file()
+    assert (ruta.stat().st_mode & 0o777) == 0o644
+    with np.load(ruta) as datos:
+        assert int(datos["repeticiones_completadas"]) == 2
+        assert int(datos["n_heats"]) == 2
+        assert int(datos["max_pasos"]) == 12
+        assert int(datos["tam_heat"]) == 5
+        assert datos["semillas"].tolist() == [[42, 999, 0], [42, 999, 1]]
+        np.testing.assert_array_equal(datos["aptitudes"], a.aptitudes)
+    llamadas["n"] = 0
+    b = sondear_real(poblacion, **args)
+    assert llamadas["n"] == 0
+    for campo in ("aptitudes", "vueltas", "adelantamientos", "choques"):
+        assert getattr(a, campo).tobytes() == getattr(b, campo).tobytes()
+    assert a.orden.tolist() == b.orden.tolist()
+
+
+def test_reanudacion_tras_interrupcion_reproduce_el_resultado(tmp_path, monkeypatch):
+    """Morir en la repetición 2 y reanudar da lo mismo que correr de una vez."""
+    por_repeticion = [
+        dict(aptitudes=np.array([100.0, 50.0]), vueltas=np.array([1, 0]),
+             adelantamientos=np.array([3, 1]), choques=np.array([0, 2])),
+        dict(aptitudes=np.array([200.0, 60.0]), vueltas=np.array([2, 1]),
+             adelantamientos=np.array([5, 2]), choques=np.array([1, 0])),
+        dict(aptitudes=np.array([150.0, 70.0]), vueltas=np.array([1, 1]),
+             adelantamientos=np.array([4, 3]), choques=np.array([0, 1])),
+    ]
+    llamadas = {"n": 0, "morir": True}
+
+    def evaluar_falso(poblacion, *, semilla_generacion, colisiones, max_pasos,
+                      tam_heat, vueltas, adelantamientos, choques, **ajustes):
+        """Devuelve la repetición que toca; en la primera pasada muere en la 2.ª."""
+        repeticion = list(semilla_generacion.entropy)[2]
+        if llamadas["morir"] and repeticion == 1:
+            raise RuntimeError("interrupción simulada")
+        llamadas["n"] += 1
+        datos = por_repeticion[repeticion]
+        vueltas[:] = datos["vueltas"]
+        adelantamientos[:] = datos["adelantamientos"]
+        choques[:] = datos["choques"]
+        return datos["aptitudes"]
+
+    monkeypatch.setattr(sonda_seleccion, "evaluar_poblacion_heats", evaluar_falso)
+    poblacion = np.zeros((2, 98))
+    ruta = tmp_path / "sonda-checkpoint.npz"
+    args = dict(n_heats=3, max_pasos=12, tam_heat=5, checkpoint=ruta, verbose=False)
+    with pytest.raises(RuntimeError, match="interrupción simulada"):
+        sondear_seleccion(poblacion, **args)
+    with np.load(ruta) as datos:
+        assert int(datos["repeticiones_completadas"]) == 1
+    llamadas["morir"] = False
+    reanudado = sondear_seleccion(poblacion, **args)
+    assert llamadas["n"] == 3  # 1 antes de morir + 2 al reanudar
+    fresco = sondear_seleccion(poblacion, n_heats=3, max_pasos=12, tam_heat=5,
+                               verbose=False)
+    for campo in ("aptitudes", "vueltas", "adelantamientos", "choques"):
+        assert getattr(reanudado, campo).tobytes() == getattr(fresco, campo).tobytes()
+    assert reanudado.orden.tolist() == fresco.orden.tolist()
+
+
+def test_checkpoint_incompatible_se_ignora_con_aviso(tmp_path, monkeypatch, capsys):
+    """Un checkpoint de otra población o de otros parámetros se ignora con aviso."""
+    from neuro_engine.sonda_seleccion import sondear_seleccion as sondear_real
+
+    rng = np.random.default_rng(7)
+    poblacion = inicializar_poblacion(rng, 10, 98)
+    ruta = tmp_path / "sonda-checkpoint.npz"
+    llamadas = {"n": 0}
+    real = sonda_seleccion.evaluar_poblacion_heats
+
+    def evaluar_contado(*args, **kwargs):
+        """Cuenta las llamadas y delega en el evaluador real."""
+        llamadas["n"] += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(sonda_seleccion, "evaluar_poblacion_heats", evaluar_contado)
+    args = dict(n_heats=2, max_pasos=12, tam_heat=5, checkpoint=ruta, verbose=False)
+    sondear_real(poblacion, **args)
+    assert llamadas["n"] == 2
+    # Otra población: el checkpoint no vale para ella.
+    otra = inicializar_poblacion(np.random.default_rng(8), 10, 98)
+    sondear_real(otra, **args)
+    assert llamadas["n"] == 4
+    # Otros parámetros: el checkpoint es de 12 pasos, no de 24.
+    sondear_real(poblacion, n_heats=2, max_pasos=24, tam_heat=5,
+                 checkpoint=ruta, verbose=False)
+    assert llamadas["n"] == 6
+    # Otra configuración del evaluador: mismos parámetros de repetición
+    # pero distintos coeficientes; las repeticiones no se mezclan.
+    from neuro_engine.hiperparametros import Hiperparametros, HiperparametrosEngine
+
+    ruta_ajustes = tmp_path / "sonda-ajustes.npz"
+    args_ajustes = dict(n_heats=2, max_pasos=12, tam_heat=5,
+                        checkpoint=ruta_ajustes, verbose=False)
+    sondear_real(poblacion, **args_ajustes)
+    assert llamadas["n"] == 8
+    sondear_real(
+        poblacion,
+        hiperparametros=Hiperparametros(
+            engine=HiperparametrosEngine(coef_a=1.5)),
+        **args_ajustes)
+    assert llamadas["n"] == 10
+    # Archivo corrupto: ni siquiera se puede leer.
+    ruta.write_bytes(b"esto no es un npz")
+    sondear_real(poblacion, **args)
+    assert llamadas["n"] == 12
+    # Versión de formato distinta: se rechaza con el número encontrado.
+    np.savez(tmp_path / "viejo.npz", version=np.int64(99))
+    sondear_real(poblacion, n_heats=2, max_pasos=12, tam_heat=5,
+                 checkpoint=tmp_path / "viejo.npz", verbose=False)
+    assert llamadas["n"] == 14
+    salida = capsys.readouterr().out
+    assert salida.count("Aviso: checkpoint de sonda ignorado") == 5
+    assert "los ajustes del evaluador no coinciden" in salida
+    assert "99" in salida
+
+
+def test_progreso_imprime_repeticion_y_heat(capsys):
+    """Con verbose se imprime una línea por repetición y por heat, con tiempos."""
+    rng = np.random.default_rng(7)
+    poblacion = inicializar_poblacion(rng, 10, 98)
+    sondear_seleccion(poblacion, n_heats=2, max_pasos=12, tam_heat=5, verbose=True)
+    salida = capsys.readouterr().out
+    assert "Sonda v6 repetición 1/2" in salida
+    assert "Sonda v6 repetición 2/2" in salida
+    assert "heat 1/2" in salida
+    assert "heat 2/2" in salida
+    assert "completada en" in salida
+    sondear_seleccion(poblacion, n_heats=1, max_pasos=12, tam_heat=5, verbose=False)
+    salida_silencio = capsys.readouterr().out
+    assert "repetición" not in salida_silencio
+    assert "heat" not in salida_silencio

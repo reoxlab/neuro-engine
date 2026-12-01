@@ -177,6 +177,47 @@ class TestMuroV3(unittest.TestCase):
         self.assertEqual(coche.compuesto, "blando")
         self.assertEqual(coche.paradas_pits, 1)
 
+    def test_entrar_pits_respeta_compuesto_del_muro(self):
+        """entrar_pits conserva el compuesto fijado por el muro y lo monta.
+
+        Sin la guarda de _compuesto_parada en entrar_pits, el blando del
+        muro se reescribiría con decidir_muro (duro sin vueltas
+        restantes) y la parada montaría duro en vez de blando.
+        """
+        from neuro_engine.muro_v3 import aplicar_decision_muro
+
+        coche = Coches(pista=pista_monaco(), muro="v3", n_oculta=4)
+        coche.reset(seed=1)
+        coche.colocar_en(coche.pista.longitud_total - 40.0)
+        decision = {"llamar_pits": True, "gas_objetivo_kg": 80.0,
+                    "tiempo_reparacion_s": 2.8, "cambio_ruedas": True,
+                    "compuesto": "blando"}
+        aplicar_decision_muro(coche, decision)
+        self.assertTrue(coche.entrar_pits())
+        self.assertTrue(coche.en_pits)
+        self.assertEqual(coche._compuesto_parada, "blando")
+        coche.dano = 0.0
+        coche.combustible = coche.F_max
+        self.assertGreater(coche.iniciar_parada(), 0.0)
+        while coche.en_parada:
+            coche._paso_parada()
+        self.assertEqual(coche.compuesto, "blando")
+        self.assertEqual(coche.paradas_pits, 1)
+
+    def test_entrar_pits_sin_decision_del_muro_decide_compuesto(self):
+        """Sin decisión previa, entrar_pits fija el compuesto con decidir_muro.
+
+        Cubre la otra rama de la guarda: con _compuesto_parada en None,
+        entrar_pits decide el compuesto en vez de dejarlo sin fijar.
+        """
+        coche = Coches(pista=pista_monaco(), muro="v3", n_oculta=4)
+        coche.reset(seed=1)
+        coche.colocar_en(coche.pista.longitud_total - 40.0)
+        self.assertIsNone(coche._compuesto_parada)
+        esperado = coche.decidir_muro()["compuesto"]
+        self.assertTrue(coche.entrar_pits())
+        self.assertEqual(coche._compuesto_parada, esperado)
+
     def test_interfaz_y_determinismo(self):
         """Verifica tipos, orden y dependencia exclusiva del estado. Devuelve None."""
         primero = Coches()

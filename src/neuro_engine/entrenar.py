@@ -172,6 +172,7 @@ def entrenar(
     n_oculta: int | None = None,
     pits: dict | None = None,
     tam_heat: int | None = None,
+    n_salidas: int | None = None,
 ) -> dict[str, Any]:
     """Ejecuta un ciclo de neuroevolución determinista sobre un ambiente.
 
@@ -211,8 +212,9 @@ def entrenar(
             (por ejemplo, restaurado desde un checkpoint).
         n_oculta: Ancho oculto para Coches. None conserva la red del ambiente.
         pits: Opciones del muro que se aplican antes de iniciar el entrenamiento.
-        tam_heat: Si se indica, evalúa en heats escalares de hasta ese tamaño
-            con la red histórica de dos salidas.
+        tam_heat: Si se indica, evalúa en heats escalares de hasta ese tamaño.
+        n_salidas: Salidas de la red en los heats (2 o 3); solo tiene efecto
+            con tam_heat. None conserva el histórico de dos salidas.
         usar_flota: Si es ``True`` (solo ambiente ``coches``), cada
             generación se evalúa por lotes con ``flota`` (N episodios en
             una sola llamada Numba con ``prange``) en lugar de episodio
@@ -237,10 +239,15 @@ def entrenar(
             f"generacion_inicial ({generacion_inicial})."
         )
 
+    if n_salidas is not None and tam_heat is None:
+        raise ValueError("n_salidas solo tiene efecto con tam_heat.")
+    n_salidas_heats: int | None = None
     if n_oculta is not None or pits is not None or tam_heat is not None:
         if not isinstance(ambiente, Coches):
             raise ValueError("La red configurable, los pits y los heats requieren Coches.")
-        ambiente.configurar_estrategia(n_oculta, pits, n_salidas=2 if tam_heat is not None else None)
+        if tam_heat is not None:
+            n_salidas_heats = 2 if n_salidas is None else n_salidas
+        ambiente.configurar_estrategia(n_oculta, pits, n_salidas=n_salidas_heats)
     if tam_heat is not None:
         HiperparametrosSesion(tam_heat=tam_heat)
         if usar_flota or registrar_mejor_trayectoria or not ambiente.trafico_en_obs:
@@ -324,7 +331,7 @@ def entrenar(
             campo.name: getattr(ambiente, campo.name) for campo in fields(HiperparametrosPits)
         }
         meta_coches = {"ajustes_engine": ajustes_engine, "ajustes_pits": ajustes_pits,
-                       "tam_heat": tam_heat}
+                       "tam_heat": tam_heat, "n_salidas": n_salidas_heats}
 
     for g in range(generacion_inicial, generaciones):
         aptitudes = np.empty(cfg.tam_poblacion, dtype=np.float64)
@@ -341,7 +348,7 @@ def entrenar(
                 bonus_vuelta=ambiente.bonus_vuelta, n_oculta=ambiente.capas[1],
                 pits={campo.name: getattr(ambiente, campo.name) for campo in fields(HiperparametrosPits)},
                 stall_pasos=ambiente.stall_pasos, stall_avance_min=ambiente.stall_avance_min,
-                vueltas=vueltas,
+                vueltas=vueltas, n_salidas=n_salidas_heats,
             )
             telemetrias = [{"aptitud": float(a), "vueltas": int(v)} for a, v in zip(aptitudes, vueltas)]
         elif usar_flota:
@@ -659,6 +666,8 @@ def _crear_parser() -> argparse.ArgumentParser:
         flag = "--stall-avance" if nombre == "stall_avance_min" else "--" + nombre.replace("_", "-")
         parser.add_argument(flag, dest=nombre, type=type(getattr(ENGINE_DEFECTO, nombre)))
     parser.add_argument("--tam-heat", type=int, help="Activa la evaluación escalar en heats.")
+    parser.add_argument("--n-salidas", type=int, choices=(2, 3), default=None,
+                        help="Salidas de la red con --tam-heat (2 por defecto; 3 usa pedales).")
     for campo in fields(HiperparametrosPits):
         nombre = campo.name
         flag = "--" + nombre.replace("_", "-")
@@ -934,6 +943,17 @@ def main(argv: list[str] | None = None) -> int:
     tam_heat = ckpt_meta.get("tam_heat", args.tam_heat)
     if args.tam_heat is not None and args.tam_heat != tam_heat:
         print("Aviso (--resume): --tam-heat difiere del guardado; se usa lo guardado.")
+    if "n_salidas" in ckpt_meta:
+        n_salidas = ckpt_meta["n_salidas"]
+    elif ckpt_meta.get("tam_heat") is not None:
+        # Checkpoint de heats anterior a m6: siempre fue de 2 salidas.
+        n_salidas = 2
+    else:
+        n_salidas = args.n_salidas
+    if args.n_salidas is not None and args.n_salidas != n_salidas:
+        print("Aviso (--resume): --n-salidas difiere del guardado; se usa lo guardado.")
+    if n_salidas is not None and tam_heat is None:
+        parser.error("--n-salidas requiere --tam-heat.")
     if tam_heat is not None and (args.evaluacion_lote or args.legacy or args.trayectoria):
         parser.error("--tam-heat requiere observación v4 y evaluación escalar sin trayectoria.")
     if "plan_compuestos" in ajustes_pits:
@@ -995,6 +1015,7 @@ def main(argv: list[str] | None = None) -> int:
         rng_inicial=rng_ini,
         usar_flota=bool(args.evaluacion_lote),
         tam_heat=tam_heat,
+        n_salidas=n_salidas,
     )
     tiempo_total = time.perf_counter() - t0
 

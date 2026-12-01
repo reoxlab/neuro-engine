@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import fields
 import json
+import os
 from stat import S_IMODE
 
 import numpy as np
@@ -13,6 +14,21 @@ from neuro_engine.hiperparametros import Hiperparametros
 optuna = pytest.importorskip("optuna")
 
 from neuro_engine import estudio_optuna as estudio
+
+
+@pytest.fixture
+def umask_0002():
+    """Fija umask 0002 durante el test y lo restaura después.
+
+    Con ese umask, un archivo creado sin chmod explícito quedaría en
+    0664: el modo 0644 solo se consigue con el fix, no regalado por
+    el umask del entorno.
+    """
+    anterior = os.umask(0o002)
+    try:
+        yield
+    finally:
+        os.umask(anterior)
 
 
 @pytest.mark.parametrize("fase", (1, 2))
@@ -44,7 +60,7 @@ def test_sugerencias_en_dominios(fase):
         assert config.engine.sigma_fin == config.engine.sigma_ini == 0.10
 
 
-def test_piloto_fase_2_hereda_fase_1(tmp_path, monkeypatch, capsys):
+def test_piloto_fase_2_hereda_fase_1(tmp_path, monkeypatch, capsys, umask_0002):
     """Ejecuta un trial ligero por fase y compara la herencia en los JSON temporales."""
     siembra = tmp_path / "siembra.npz"
     siembra.touch()
@@ -82,8 +98,13 @@ def test_piloto_fase_2_hereda_fase_1(tmp_path, monkeypatch, capsys):
         assert S_IMODE(ruta.stat().st_mode) == 0o644
 
 
-def test_informe_atomico_modo_0644(tmp_path):
-    """Comprueba que _escribir_informe deja informe.md en modo 0644."""
+def test_informe_atomico_modo_0644(tmp_path, umask_0002):
+    """Comprueba que _escribir_informe deja informe.md en modo 0644.
+
+    Con umask 0002 el informe sin chmod quedaría en 0664, así que el
+    test falla sin el fix. Además no debe quedar ningún temporal
+    huérfano: el reemplazo fue atómico.
+    """
     busqueda = optuna.create_study(direction="maximize")
     busqueda.add_trial(optuna.trial.create_trial(value=1.0))
     candidato = {"trial": 0, "hiperparametros": Hiperparametros().a_dict(),
@@ -96,10 +117,11 @@ def test_informe_atomico_modo_0644(tmp_path):
     ruta = tmp_path / "informe.md"
     assert ruta.is_file()
     assert S_IMODE(ruta.stat().st_mode) == 0o644
+    assert not list(tmp_path.glob("tmp*"))
     assert "El trial 0 obtuvo la mayor aptitud media" in ruta.read_text()
 
 
-def test_confirmacion_exige_12_trials_y_publica_ganador(tmp_path, monkeypatch):
+def test_confirmacion_exige_12_trials_y_publica_ganador(tmp_path, monkeypatch, umask_0002):
     """Confirma 12 candidatos sintéticos y comprueba el preset elegido por pista."""
     busqueda = optuna.create_study(direction="maximize")
     for numero in range(12):

@@ -327,6 +327,47 @@ class TestFlotaEquivalencia(unittest.TestCase):
         self.assertLess(coches[1].v, 0.0)
         self.assertLess(coches[2].v, 6.0)
 
+    def test_paridad_pedales_u_y_giro_en_reversa_varios_pasos(self):
+        """Compara 20 pasos en x, y, rumbo y s_total con u>0 y giro en reversa.
+
+        m5(d): un auto acelera a fondo con giro, otro gira en reversa tras
+        frenar desde 2 m/s y un tercero frena a medio pedal con giro; los
+        tres caminos coinciden a 1e-9 en posición, rumbo, progreso y velocidad.
+        """
+        coches = [Coches(pits_activo=False) for _ in range(3)]
+        genomas = np.zeros((len(coches), coches[0].red.n_parametros))
+        # Auto 0: acelerador a fondo con giro.
+        genomas[0, -3] = 1.0
+        genomas[0, -2] = 1000.0
+        genomas[0, -1] = -1000.0
+        # Auto 1: giro en reversa (freno casi a fondo, acelerador cero).
+        # Parte de 2 m/s (el valor inicial del constructor) y frena hasta
+        # engranar la marcha atrás, como dice el docstring.
+        coches[1].v = 2.0
+        genomas[1, -3] = 2.0
+        genomas[1, -2] = -1000.0
+        genomas[1, -1] = 8.0
+        # Auto 2: freno parcial con giro desde 10 m/s.
+        genomas[2, -3] = 0.5
+        genomas[2, -2] = -1000.0
+        genomas[2, -1] = 0.0
+        coches[2].v = 10.0
+        flota = Flota.desde_coches(coches, genomas)
+        for _ in range(20):
+            flota.paso()
+            for i, (coche, genoma) in enumerate(zip(coches, genomas)):
+                salida = coche.red.forward(genoma, coche.observacion())
+                coche.paso(coche.accion_desde_salida(salida))
+                self.assertAlmostEqual(flota.x[i], coche.x, places=9)
+                self.assertAlmostEqual(flota.y[i], coche.y, places=9)
+                self.assertAlmostEqual(flota.rumbo[i], coche.rumbo, places=9)
+                self.assertAlmostEqual(flota.s_total[i], coche.s_total, places=9)
+                self.assertAlmostEqual(flota.v[i], coche.v, places=9)
+        self.assertGreater(coches[0].v, 2.0)
+        self.assertLess(coches[1].v, 0.0)
+        self.assertNotEqual(coches[1].rumbo, 0.0)
+        self.assertLess(coches[2].v, 10.0)
+
     def test_penalizacion_choque_no_diverge(self):
         """La constante de aptitud de la flota es la de Coches."""
         self.assertEqual(_PENALIZACION_CHOQUE, Coches.PENALIZACION_CHOQUE)

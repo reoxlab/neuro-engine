@@ -59,7 +59,7 @@ distintas y ordena por vueltas medias antes que por aptitud media.
 | Autos por heat (`tam_heat`) | 20 | Igual que la etapa C y que la exportación v5: tráfico real de carrera. |
 | Colisiones / pits | Sí / activos | Igual que el currículo: sin contactos no hay choques que penalizar ni tráfico que sortear. |
 | Semillas | `SeedSequence([42, 999, r])`, r = 0, 1, 2 | 42 y 999 heredan la exportación v5; la tercera componente distingue las particiones y las deja fijas: repetir la sonda da el mismo resultado bit a bit. |
-| Coeficientes | `Hiperparametros` (defecto: `ENGINE_DEFECTO`) | La sonda NO define coeficientes: lee `coef_a/b/c/d`, `bonus_vuelta`, `stall_pasos`, `stall_avance_min` y `n_oculta` de la configuración y los pasa al evaluador. Cambiar un coeficiente es cambiar `hiperparametros.py`, fuera de esta spec. |
+| Coeficientes | `Hiperparametros` (defecto: `ENGINE_DEFECTO`) | La sonda NO define coeficientes: lee `coef_a/b/c/d`, `bonus_vuelta`, `stall_pasos`, `stall_avance_min` y `n_oculta` de la configuración y los pasa al evaluador. Cambiar un coeficiente es cambiar `hiperparametros.py`, fuera de esta spec. Con un `Hiperparametros` completo, la sonda usa además `.pits` (estrategia del muro) y `.sesion` (pista y clave de clima, `tam_heat`, `max_pasos` cuando no es `None`) como valores por defecto del evaluador; los argumentos explícitos los sobrescriben. `.sesion.semilla` y `.sesion.generaciones` no se usan: las semillas de la sonda son fijas y la sonda no entrena. |
 
 ### Regla de ordenación (lexicográfica, en este orden)
 
@@ -172,7 +172,10 @@ exportado en `genomas.npz`, y `"sonda": "v6"`, `n_heats`, `max_pasos`,
 `[4, 4, 4]` (4.00 vueltas medias, finalista) sin reejecutar la sonda.
 `mejor_aptitud` en v6 es la aptitud media del 1.º por vueltas medias
 en 3 heats de 18000 pasos, no comparable con la de v5 (1 heat de 6000
-pasos). La CLI añade `--sonda v5|v6` (por defecto v5); con `--etapa`
+pasos). La sonda guarda su avance parcial junto a la salida
+(`<salida>.sonda-checkpoint.npz`, sección 5): si la exportación muere a
+mitad de la sonda, repetir el comando retoma desde la repetición
+siguiente. La CLI añade `--sonda v5|v6` (por defecto v5); con `--etapa`
 el flag se rechaza con error, no se ignora en silencio:
 
 ```bash
@@ -223,6 +226,33 @@ del checkpoint final de C, no reentrena nada.
   extremo a extremo con la sonda real (heats de 600 pasos por tiempo de
   suite; la sonda con los 18000 pasos por defecto se ejercita sin mock
   sobre 10 genomas, 142.5 s medidos en proceso aislado con Numba frío).
+
+### Progreso, checkpoint y reanudación (m2)
+
+La sonda completa tarda ~21 min con la población entera, así que
+`sondear_seleccion` imprime una línea por repetición y por heat con su
+tiempo (una línea por heat, cada ~42 s, y una por repetición al
+completarla), y si se pasa `checkpoint=<ruta.npz>` guarda sus matrices
+parciales tras cada repetición completada (escritura atómica: temporal
+en modo 0644 + `os.replace`). Si el proceso muere, repetir la llamada
+con el mismo checkpoint retoma desde la repetición siguiente: cada
+repetición usa su propia `SeedSequence([42, 999, r])` y no depende de las
+anteriores, así que reanudar da los mismos números bit a bit que correr
+de una vez. Un checkpoint solo vale para la misma población (huella
+sha256), los mismos `n_heats`, `max_pasos`, `tam_heat` y semillas, y los
+mismos ajustes del evaluador (huella de motor, pits, pista y clima); si
+no coincide o está corrupto, se ignora con un aviso y la sonda empieza
+de cero. `exportar_escuderia` con `metodo="v6"` guarda el checkpoint
+junto a la salida (`<salida>.sonda-checkpoint.npz`).
+
+### Pits y sesión por defecto (m5)
+
+Con un `Hiperparametros` completo, la sonda usa `.pits` y `.sesion`
+como valores por defecto del evaluador (sección 2); los argumentos
+explícitos de `sondear_seleccion` (`max_pasos`, `tam_heat`,
+`ajustes_heat`) los sobrescriben. Con un `HiperparametrosEngine` o
+`None`, solo el motor aporta valores. Pasar un `Hiperparametros` con
+todo por defecto da los mismos números bit a bit que no pasarlo.
 
 ## 6. Pendiente (fuera de esta spec)
 

@@ -24,6 +24,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--generaciones", type=int, help="Duración total de la fase.")
     parser.add_argument("--max-pasos", type=int)
     parser.add_argument("--salida", required=True, type=Path)
+    parser.add_argument("--n-salidas", type=int, choices=(2, 3), default=None,
+                        help="Salidas de la red en los heats (2 por defecto; 3 usa pedales).")
     parser.add_argument("--resume", type=Path, help="Base del checkpoint, sin extensión.")
     args = parser.parse_args(argv)
     cfg = ConfigEvolucion()
@@ -31,6 +33,7 @@ def main(argv: list[str] | None = None) -> int:
     generaciones = args.generaciones
     max_pasos = args.max_pasos
     semilla = args.semilla
+    n_salidas = 2 if args.n_salidas is None else args.n_salidas
     if args.resume is None:
         if args.fase == 2:
             parser.error("La fase 2 requiere un checkpoint final de fase 1 o uno de fase 2.")
@@ -38,7 +41,7 @@ def main(argv: list[str] | None = None) -> int:
         if semilla < 0:
             parser.error("La semilla debe ser no negativa.")
         rng = np.random.default_rng(semilla)
-        poblacion = sembrar_poblacion(args.semillas, rng)
+        poblacion = sembrar_poblacion(args.semillas, rng, n_salidas=n_salidas)
     else:
         poblacion, generacion, rng, meta = cargar_checkpoint(args.resume)
         fase_anterior = meta.get("fase")
@@ -60,6 +63,9 @@ def main(argv: list[str] | None = None) -> int:
         semilla = meta["semilla"]
         max_pasos = meta["max_pasos"]
         cfg = ConfigEvolucion(**meta["config_evolucion"])
+        n_salidas = meta.get("n_salidas", 2)
+        if args.n_salidas is not None and args.n_salidas != n_salidas:
+            parser.error("Al reanudar se conserva el número de salidas del checkpoint.")
     if generaciones is None:
         generaciones = GENERACIONES_POR_FASE[args.fase]
     if max_pasos is None:
@@ -70,7 +76,7 @@ def main(argv: list[str] | None = None) -> int:
         poblacion, cfg, rng, fase=args.fase, semilla=semilla,
         inicio_fase=inicio_fase, generacion_inicial=generacion,
         generaciones=generaciones, dir_salida=args.salida, max_pasos=max_pasos,
-        verbose=True,
+        verbose=True, n_salidas=n_salidas,
     )
     return 0
 

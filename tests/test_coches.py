@@ -4,7 +4,18 @@ import math
 import unittest
 import numpy as np
 
-from neuro_engine.ambientes.coches import Coches, N_PARAMETROS_V5
+from neuro_engine.ambientes.coches import (
+    Coches,
+    N_PARAMETROS_V1,
+    N_PARAMETROS_V2,
+    N_PARAMETROS_V3,
+    N_PARAMETROS_V4,
+    N_PARAMETROS_V5,
+    expandir_genoma_a_v4,
+)
+from neuro_engine.hiperparametros import parametros_engine
+from neuro_engine.pista import pista_monaco
+from neuro_engine.viento import CampoViento
 from neuro_engine.carrera import Carrera
 from neuro_engine.entrenar import entrenar
 from neuro_engine.evolucion import ConfigEvolucion
@@ -191,6 +202,198 @@ class TestCochesPedales(unittest.TestCase):
         self.assertEqual(lote.coches[0].pasos, 10)
         self.assertGreater(escalar.coches[0].v, 0.0)
         self.assertAlmostEqual(escalar.coches[0].v, lote.coches[0].v, places=12)
+
+
+class TestCochesPedalesM5(unittest.TestCase):
+    """Brechas de tests de pedales cerradas en la ronda m5."""
+
+    def test_adaptar_encadena_68_80_86_a_105(self) -> None:
+        """Comprueba el encadenamiento 68/80/86 -> 98 -> 105 y devuelve None.
+
+        m5(a): cada genoma histórico llega a 105 parámetros con el freno
+        en sesgo −6, y las dos primeras salidas coinciden con la expansión
+        a v4 sobre la misma observación.
+        """
+        rng = np.random.default_rng(37)
+        nuevo = Coches()
+        anterior = Coches(n_salidas=2)
+        freno_inicial = 1.0 / (1.0 + math.exp(6.0))
+        for n in (N_PARAMETROS_V1, N_PARAMETROS_V2, N_PARAMETROS_V3):
+            genoma = rng.normal(size=n)
+            expandido = nuevo.adaptar_genoma(genoma)
+            self.assertEqual(expandido.shape, (N_PARAMETROS_V5,))
+            self.assertEqual(expandido[-1], -6.0)
+            np.testing.assert_array_equal(
+                anterior.adaptar_genoma(genoma), expandir_genoma_a_v4(genoma)
+            )
+            for obs in rng.uniform(size=(3, nuevo.n_entradas)):
+                salida_anterior = anterior.red.forward(
+                    expandir_genoma_a_v4(genoma), obs
+                )
+                salida_nueva = nuevo.red.forward(expandido, obs)
+                np.testing.assert_array_equal(salida_anterior, salida_nueva[:2])
+                self.assertAlmostEqual(
+                    nuevo.accion_desde_salida(salida_nueva)[2],
+                    freno_inicial, places=9,
+                )
+
+    def test_adaptar_n_oculta_4_y_5_a_tres_salidas(self) -> None:
+        """Comprueba la expansión 2 -> 3 salidas con h=4 y h=5 y devuelve None.
+
+        m5(b): con 13 entradas, h=4 pasa de 66 a 71 parámetros y h=5 de 82
+        a 88; el freno nace en sesgo −6 y las dos primeras salidas coinciden
+        con la red de dos salidas del mismo ancho.
+        """
+        rng = np.random.default_rng(11)
+        for h in (4, 5):
+            n_dos = parametros_engine(h, 2)
+            n_tres = parametros_engine(h, 3)
+            genoma = rng.normal(size=n_dos)
+            nuevo = Coches(n_oculta=h)
+            anterior = Coches(n_oculta=h, n_salidas=2)
+            expandido = nuevo.adaptar_genoma(genoma)
+            self.assertEqual(expandido.shape, (n_tres,))
+            self.assertEqual(expandido[-1], -6.0)
+            for obs in rng.uniform(size=(3, nuevo.n_entradas)):
+                salida_anterior = anterior.red.forward(genoma, obs)
+                salida_nueva = nuevo.red.forward(expandido, obs)
+                np.testing.assert_array_equal(salida_anterior, salida_nueva[:2])
+        # Un genoma de 98 no cabe en una red h=4 de 71 parámetros.
+        with self.assertRaises(ValueError):
+            Coches(n_oculta=4).adaptar_genoma(np.zeros(N_PARAMETROS_V4))
+
+    def test_adaptar_no_muta_el_genoma(self) -> None:
+        """Comprueba que adaptar_genoma deja intacta la entrada y devuelve None.
+
+        m5(c): para 68, 80, 86, 98 y 105, el genoma de entrada conserva sus
+        valores y la expansión, cuando la hay, es un arreglo nuevo.
+        """
+        rng = np.random.default_rng(23)
+        coche = Coches()
+        for n in (N_PARAMETROS_V1, N_PARAMETROS_V2, N_PARAMETROS_V3,
+                  N_PARAMETROS_V4, N_PARAMETROS_V5):
+            genoma = rng.normal(size=n)
+            copia = genoma.copy()
+            expandido = coche.adaptar_genoma(genoma)
+            np.testing.assert_array_equal(genoma, copia)
+            if n != N_PARAMETROS_V5:
+                self.assertIsNot(expandido, genoma)
+                self.assertEqual(expandido.shape, (N_PARAMETROS_V5,))
+            else:
+                np.testing.assert_array_equal(expandido, copia)
+
+    def test_umbral_reversa_b_y_v(self) -> None:
+        """Comprueba el umbral b >= 0.99 y v <= 0.1 de la reversa y devuelve None.
+
+        m5(f): con b=0.98 no engrana; con b=0.99 y v=0.1 sí, y arranca desde
+        v sin salto (v - G·DT); con v=0.11 el primer paso solo frena hasta 0
+        y la reversa engrana en el siguiente.
+        """
+        for b, v0, engrana in ((0.98, 0.0, False), (0.99, 0.0, True),
+                               (0.99, 0.1, True), (0.99, 0.100001, False)):
+            coche = Coches(pits_activo=False, k_arrastre=0.0)
+            coche.v = v0
+            coche.paso((0.0, 0.0, b))
+            if engrana:
+                self.assertAlmostEqual(coche.v, v0 - coche.G * coche.DT, places=9)
+            else:
+                self.assertEqual(coche.v, 0.0)
+        coche = Coches(pits_activo=False, k_arrastre=0.0)
+        coche.v = 0.11
+        coche.paso((0.0, 0.0, 1.0))
+        self.assertEqual(coche.v, 0.0)
+        coche.paso((0.0, 0.0, 1.0))
+        self.assertLess(coche.v, 0.0)
+
+    def test_reversa_bloqueada_sin_combustible(self) -> None:
+        """Comprueba que sin combustible el freno a fondo no engrana reversa.
+
+        m5(f): con el depósito vacío, diez pasos con b=1 dejan v en 0.
+        """
+        coche = Coches(pits_activo=False, k_arrastre=0.0)
+        coche.combustible = 0.0
+        coche.v = 0.0
+        for _ in range(10):
+            coche.paso((0.0, 0.0, 1.0))
+        self.assertEqual(coche.v, 0.0)
+
+    def test_reversa_bloqueada_en_pits(self) -> None:
+        """Comprueba que en el carril el freno a fondo no engrana reversa.
+
+        m5(f): dentro de pits manda _accion_pits y la reversa queda
+        desactivada: v nunca baja de 0 en 60 pasos con b=1.
+        """
+        coche = Coches(pista=pista_monaco(), k_arrastre=0.0)
+        coche.reset(seed=1)
+        coche.colocar_en(coche.pista.longitud_total - 40.0)
+        self.assertTrue(coche.entrar_pits())
+        coche.v = 0.0
+        v_min = 0.0
+        for _ in range(60):
+            coche.paso((0.0, 0.0, 1.0))
+            v_min = min(v_min, coche.v)
+        self.assertEqual(v_min, 0.0)
+
+    def test_reversa_con_viento_en_contra(self) -> None:
+        """Comprueba que el viento en contra no bloquea la reversa y devuelve None.
+
+        m5(f): con viento de 8 y 20 m/s en contra, 30 pasos con b=1 llegan
+        al límite de reversa (−3 m/s), igual que sin viento; y sin pedal el
+        viento solo no empuja el auto hacia atrás desde parado.
+        """
+        for wx in (-8.0, -20.0):
+            campo = CampoViento(1, base=(wx, 0.0), rafagas=[])
+            coche = Coches(pits_activo=False, viento=campo)
+            coche.reset(seed=1)
+            coche.v = 0.0
+            for _ in range(30):
+                coche.paso((0.0, 0.0, 1.0))
+            self.assertEqual(coche.v, -3.0)
+            quieto = Coches(
+                pits_activo=False,
+                viento=CampoViento(1, base=(wx, 0.0), rafagas=[]),
+            )
+            quieto.reset(seed=1)
+            quieto.v = 0.0
+            for _ in range(60):
+                quieto.paso((0.0, 0.0, 0.0))
+            self.assertEqual(quieto.v, 0.0)
+
+    def test_ganancia_accion_pits(self) -> None:
+        """Comprueba la ganancia proporcional de _accion_pits y devuelve None.
+
+        m5(g): lejos del box el objetivo es pit_v_max y el error
+        (v_pit − v) / v_max reparte acelerador y freno con ganancia 1/v_max;
+        cerca del box el objetivo baja con d_box · 0.8 y el freno crece.
+        """
+        coche = Coches()
+        v_pit = coche.pit_v_max
+        v_max = coche.v_max
+        # Lejos del box: error +0.5 -> u=0.5; error −0.25 -> b=0.25; error 0 -> quieto.
+        coche.v = v_pit - 0.5 * v_max
+        _, u, b = coche._accion_pits((0.0, 1.0, 0.0))
+        self.assertAlmostEqual(u, 0.5, places=12)
+        self.assertEqual(b, 0.0)
+        coche.v = v_pit + 0.25 * v_max
+        _, u, b = coche._accion_pits((0.0, 1.0, 0.0))
+        self.assertEqual(u, 0.0)
+        self.assertAlmostEqual(b, 0.25, places=12)
+        coche.v = v_pit
+        _, u, b = coche._accion_pits((0.0, 1.0, 0.0))
+        self.assertEqual((u, b), (0.0, 0.0))
+        # Cerca del box (d_box=2 m): el objetivo es 1.6 m/s y el error manda.
+        coche._pits_recorrido = coche.pit_box_progreso - 2.0
+        self.assertAlmostEqual(min(v_pit, 2.0 * 0.8), 1.6, places=12)
+        coche.v = 1.6 + 0.5 * v_max
+        _, u, b = coche._accion_pits((0.0, 1.0, 0.0))
+        self.assertEqual(u, 0.0)
+        self.assertAlmostEqual(b, 0.5, places=12)
+        # Casi en el box (d_box=1.5 m): el objetivo es 1.2 m/s, freno casi a fondo.
+        coche._pits_recorrido = coche.pit_box_progreso - 1.5
+        coche.v = v_max
+        _, u, b = coche._accion_pits((0.0, 1.0, 0.0))
+        self.assertEqual(u, 0.0)
+        self.assertAlmostEqual(b, (v_max - 1.2) / v_max, places=12)
 
 
 class TestCochesEpisodio(unittest.TestCase):

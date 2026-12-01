@@ -175,19 +175,33 @@ def _evaluar(config: Hiperparametros, fase: int, semillas: tuple[int, ...], pilo
             "objetivo": median(r["objetivo"] for r in validacion), "validacion": validacion}
 
 
-def _guardar_json(ruta: Path, datos: dict) -> None:
-    """Guarda datos como JSON en ruta mediante un reemplazo atómico. Devuelve None."""
+def _guardar_atomico(ruta: Path, escribir) -> None:
+    """Escribe ruta con un reemplazo atómico en modo 0644. Devuelve None.
+
+    escribir recibe el archivo temporal ya abierto y vuelca el contenido.
+    El modo se fija en el temporal antes del reemplazo, así la ruta final
+    nace con 0644 sea cual sea el umask y sin ventana con otro modo.
+    """
     ruta.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(mode="w", dir=ruta.parent, encoding="utf-8", delete=False) as archivo:
         temporal = Path(archivo.name)
         try:
-            json.dump(datos, archivo, ensure_ascii=False, indent=2, allow_nan=False)
-            archivo.write("\n")
+            escribir(archivo)
             archivo.close()
+            temporal.chmod(0o644)
             temporal.replace(ruta)
-            ruta.chmod(0o644)
         finally:
             temporal.unlink(missing_ok=True)
+
+
+def _guardar_json(ruta: Path, datos: dict) -> None:
+    """Guarda datos como JSON en ruta mediante un reemplazo atómico. Devuelve None."""
+    def escribir(archivo):
+        """Vuelca datos como JSON con salto final. Devuelve None."""
+        json.dump(datos, archivo, ensure_ascii=False, indent=2, allow_nan=False)
+        archivo.write("\n")
+
+    _guardar_atomico(ruta, escribir)
 
 
 def _guardar_texto(ruta: Path, texto: str) -> None:
@@ -196,16 +210,7 @@ def _guardar_texto(ruta: Path, texto: str) -> None:
     Mismo patrón que _guardar_json para que lo lea otro usuario.
     Devuelve None.
     """
-    ruta.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(mode="w", dir=ruta.parent, encoding="utf-8", delete=False) as archivo:
-        temporal = Path(archivo.name)
-        try:
-            archivo.write(texto)
-            archivo.close()
-            temporal.replace(ruta)
-            ruta.chmod(0o644)
-        finally:
-            temporal.unlink(missing_ok=True)
+    _guardar_atomico(ruta, lambda archivo: archivo.write(texto))
 
 
 def _abrir_estudio(salida: Path, fase: int, piloto: bool) -> optuna.Study:

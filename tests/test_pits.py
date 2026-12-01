@@ -568,6 +568,65 @@ class TestMuroV1(unittest.TestCase):
         self.assertAlmostEqual(dec["tiempo_reparacion_s"], 3.2)
 
 
+class TestCicloPitsTresSalidas(unittest.TestCase):
+    """Ciclo completo de boxes con tres salidas (pedales)."""
+
+    def test_ciclo_completo_tres_salidas(self) -> None:
+        """El auto entra, para, sale y sigue con acciones de tres mandos.
+
+        m5(e): con (steer, u, b) el ambiente toma el control en el carril
+        igual que con dos salidas: una parada, salida limpia, sin choques.
+        """
+        env = Coches(pista=pista_monaco(), max_pasos=60000)
+        env.reset(seed=1)
+        env.colocar_en(env.pista.longitud_total - 40.0)
+        self.assertTrue(env.entrar_pits())
+        while not env.en_parada and env.pasos < 5000 and not env.terminado():
+            env.paso((0.0, 1.0, 0.0))
+        self.assertTrue(env.en_parada, "el auto debe detenerse en el box")
+        while env.en_pits and env.pasos < 20000 and not env.terminado():
+            env.paso((0.0, 1.0, 0.0))
+        self.assertFalse(env.en_pits)
+        self.assertEqual(env.paradas_pits, 1)
+        self.assertFalse(env.chocado)
+        self.assertFalse(env.estancado)
+
+    def test_parada_duracion_cero_tres_salidas(self) -> None:
+        """La parada de duración cero cuenta sin detener el auto y devuelve None.
+
+        m5(e): sin cambio de ruedas, sin reparación y con el objetivo de
+        combustible por debajo de la carga, la parada dura cero pasos: se
+        registra al llegar al box sin pasar por en_parada, el paso continúa
+        frenando a fondo desde la velocidad de llegada y el auto sale limpio.
+        """
+        env = Coches(
+            pista=pista_monaco(), max_pasos=60000, cambio_ruedas=False,
+            reparar_en_parada=False, gas_objetivo_frac=0.5,
+        )
+        env.reset(seed=1)
+        env.colocar_en(env.pista.longitud_total - 40.0)
+        self.assertTrue(env.entrar_pits())
+        vio_parada = False
+        v_llegada = None
+        while env.pasos < 5000 and not env.terminado():
+            v_antes = env.v
+            env.paso((0.0, 1.0, 0.0))
+            vio_parada = vio_parada or env.en_parada
+            if env.paradas_pits == 1:
+                v_llegada = env.v
+                self.assertLess(env.v, v_antes)
+                break
+        self.assertIsNotNone(v_llegada, "el auto debe llegar al box")
+        self.assertFalse(vio_parada, "la parada de duración cero no detiene el auto")
+        self.assertFalse(env.en_parada)
+        while env.en_pits and env.pasos < 20000 and not env.terminado():
+            env.paso((0.0, 1.0, 0.0))
+        self.assertFalse(env.en_pits)
+        self.assertEqual(env.paradas_pits, 1)
+        self.assertFalse(env.chocado)
+        self.assertFalse(env.estancado)
+
+
 if __name__ == "__main__":
     unittest.main()
 
